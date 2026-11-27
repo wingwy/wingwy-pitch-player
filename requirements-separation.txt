@@ -1,0 +1,3 @@
+# Optional modes 2/3. Install PyTorch for your GPU and its compatible ONNX Runtime first.
+# Windows NVIDIA (CUDA 12): onnxruntime-gpu[cuda,cudnn]; CPU MDX: onnxruntime.
+audio-separator==0.47.1

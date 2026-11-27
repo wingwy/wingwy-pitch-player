@@ -1,0 +1,279 @@
+# -*- coding: utf-8 -*-
+"""Read-only summaries of a complete precise F0 track; never call a model or rewrite a PCH."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import ceil, floor, sqrt
+
+import numpy as np
+
+from config import DEFAULT_NOTE_MS, NOTE_NAMES, note_to_midi
+from pitch_display import JUMP_ST, contour
+from pitch_file import FRAME_SEC
+
+# Match the visible pitch canvas (C0–C8). These are note bins, not pitch classes.
+FIRST_NOTE, LAST_NOTE = 12, 108
+RATING_VERSION = 6
+RATING_LEVELS = "DCBAS"
+RATING_LEGEND = "  ·  ".join(
+    f"{level} {name} {5+i:.1f}–{(10.0 if level == 'S' else 5.9+i):.1f}"
+    for i, (level, name) in enumerate(zip(RATING_LEVELS, ("普通", "较难", "困难", "极难", "挑战")))
+)
+MIN_RATING_SEC = .50
+LOW_TAIL_SEMITONES = 2
+LOW_HOLD_FRAMES = 40
+LOW_REPEAT_FRAMES = 16
+LOW_REPEAT_SPACING = 100
+NOTE_SUPPORT_SEC = .11  # Trend smoothing that can retain a 60 ms plateau.
+_AUTO = object()
+
+
+def _profile(low, high, anchors):
+    lo, hi = note_to_midi(low), note_to_midi(high)
+    notes, scores = zip(*((note_to_midi(n), s) for n, s in anchors))
+    return lo, hi, np.interp(np.arange(FIRST_NOTE, LAST_NOTE + 1), notes, scores)
+
+
+# Intrinsic costs at full exposure, not physiological limits or automatic grade floors.
+PROFILES = (
+    _profile("E3", "G4", (("A1", 10.), ("C2", 9.20), ("D2", 8.55), ("E2", 7.50), ("F2", 6.70),
+                           ("G2", 5.95), ("A2", 5.50), ("B2", 5.25), ("E3", 5.05), ("F3", 5.),
+                           ("E4", 5.), ("F#4", 5.60), ("G4", 6.40), ("A4", 8.00), ("B4", 8.65),
+                           ("C5", 9.28), ("D5", 9.55), ("E5", 10.))),
+    _profile("A3", "C5", (("F2", 10.), ("A2", 9.65), ("B2", 9.30), ("C3", 8.90), ("D3", 7.60),
+                           ("E3", 6.35), ("F3", 6.00), ("G3", 5.55), ("A3", 5.25), ("A#3", 5.),
+                           ("B4", 5.), ("C5", 5.65), ("D5", 6.25), ("E5", 6.90), ("F5", 7.45),
+                           ("G5", 8.25), ("A5", 8.90), ("B5", 9.45), ("C6", 9.65), ("E6", 10.))),
+)
+
+
+def note_name(note: int) -> str:
+    return f"{NOTE_NAMES[note % 12].replace('#', '♯')}{note // 12 - 1}"
+
+
+@dataclass(frozen=True)
+class NoteTimes:
+    counts: tuple[int, ...]
+    voiced: int
+    lowest: int
+    highest: int
+    core_span: int
+
+    @property
+    def range_text(self) -> str:
+        low, high = note_name(self.lowest), note_name(self.highest)
+        return low if low == high else f"{low}–{high}"
+
+    def fraction(self, note: int) -> float:
+        return self.counts[note - FIRST_NOTE] / self.voiced if FIRST_NOTE <= note <= LAST_NOTE else 0.
+
+
+@dataclass(frozen=True)
+class Difficulty:
+    tenths: int
+    low_share: float
+    high_share: float
+
+    @property
+    def value(self) -> float:
+        return self.tenths / 10
+
+    @property
+    def level(self) -> str:
+        # Apply boundaries to the value actually printed in the UI.
+        return RATING_LEVELS[min(len(RATING_LEVELS) - 1, (self.tenths - 50) // 10)]
+
+    @property
+    def text(self) -> str:
+        return f"{self.value:.1f}分（{self.level}）"
+
+
+@dataclass(frozen=True)
+class SongGrade:
+    male: Difficulty
+    female: Difficulty
+    low: int
+    high: int
+
+    @property
+    def letters(self) -> str:
+        return self.male.level + self.female.level
+
+    @property
+    def supported_range(self) -> str:
+        return note_name(self.low) if self.low == self.high else f"{note_name(self.low)}–{note_name(self.high)}"
+
+
+@dataclass(frozen=True)
+class SongOverview:
+    lead: NoteTimes | None
+    harmony: NoteTimes | None
+    grade: SongGrade | None
+
+    @property
+    def male(self) -> Difficulty | None:
+        return self.grade.male if self.grade else None
+
+    @property
+    def female(self) -> Difficulty | None:
+        return self.grade.female if self.grade else None
+
+
+def _notes(track):
+    midi = np.asarray(track, dtype=np.float64)
+    valid = (midi >= FIRST_NOTE) & (midi <= LAST_NOTE)
+    notes = np.full(midi.shape, -1, dtype=np.int16)   # gaps keep their position
+    notes[valid] = np.floor(midi[valid] + .5).astype(np.int16)
+    return notes
+
+
+def _low_rejections(notes):
+    """Reject weak note plateaus only in the sparse low tail, not a fixed octave."""
+    voiced = notes[notes >= FIRST_NOTE]
+    if not voiced.size:
+        return np.zeros(notes.shape, dtype=bool)
+    q5_index = (voiced.size * 5 + 99) // 100 - 1
+    limit = int(np.partition(voiced, q5_index)[q5_index]) - LOW_TAIL_SEMITONES
+    if voiced.min() > limit:
+        return np.zeros(notes.shape, dtype=bool)
+    cuts = np.r_[0, np.flatnonzero(np.diff(notes)) + 1, notes.size]
+    starts, lengths = cuts[:-1], np.diff(cuts)
+    pitches = notes[starts]
+    reject = []
+    for pitch in np.unique(pitches[(pitches >= FIRST_NOTE) & (pitches <= limit)]):
+        runs = pitches == pitch
+        size = lengths[runs]
+        if size.max() >= LOW_HOLD_FRAMES:
+            continue
+        times = starts[runs][size >= LOW_REPEAT_FRAMES]
+        size = size[size >= LOW_REPEAT_FRAMES]
+        # Keep isolated low notes if there are independent, sustained occurrences.
+        # Do not count adjacent fragments of the same slide as several repetitions.
+        if times.size >= 2:
+            earlier = np.searchsorted(times, times - LOW_REPEAT_SPACING, side="right") - 1
+            eligible = earlier >= 0
+            if np.any(size[eligible] + np.maximum.accumulate(size)[earlier[eligible]] >= LOW_HOLD_FRAMES):
+                continue
+        reject.append(pitch)
+    return np.isin(notes, reject)
+
+
+def _spans(labels):
+    edges = np.r_[0, np.flatnonzero(labels[1:] != labels[:-1]) + 1, labels.size]
+    return edges[:-1], edges[1:]
+
+
+@dataclass(frozen=True)
+class PreparedTrack:
+    trend: np.ndarray
+    notes: np.ndarray
+    minimum_ms: int
+
+    def view(self, raw, style, frame_sec=FRAME_SEC):
+        if style == "趋势":
+            return self.trend
+        if style == "原始" and not self.minimum_ms:
+            return raw  # An explicit way to inspect the unmodified F0.
+        masked = np.where(self.notes >= FIRST_NOTE, raw, np.nan)
+        return contour(masked, style, frame_sec, max_support_sec=NOTE_SUPPORT_SEC)
+
+
+def prepare_track(track, minimum_ms=DEFAULT_NOTE_MS, *, guard_low=True, frame_sec=FRAME_SEC):
+    """Make one time-aligned note mask shared by precise plots, distribution and scores."""
+    raw = np.asarray(track, dtype=float)
+    bins = _notes(raw)
+    valid = bins >= FIRST_NOTE
+    if guard_low:
+        valid &= ~_low_rejections(bins)
+    source = np.where(valid, raw, np.nan)
+    trend = contour(source, "趋势", frame_sec, max_support_sec=NOTE_SUPPORT_SEC)
+    if minimum_ms:
+        # If the smoother swallowed a brief pitch jump, don't show that jump
+        # in Raw or use its frames to lengthen the surrounding note.
+        trend = np.where(np.abs(trend-source) >= JUMP_ST, np.nan, trend)
+    notes = _notes(trend)
+    if notes.size:
+        starts, stops = _spans(notes)
+        for left, right in zip(starts[1:-1], stops[1:-1]):
+            pitch, previous = notes[left], notes[left-1]
+            # A shallow crossing of the rounding boundary that returns to the same
+            # pitch is often vibrato. A real jump, silence or full semitone is not bridged.
+            if (pitch >= FIRST_NOTE and previous >= FIRST_NOTE and abs(pitch-previous) == 1
+                    and notes[right] == previous and (right-left)*frame_sec <= .15 + 1e-9
+                    and np.max(np.abs(trend[left:right] - previous)) <= .68):
+                notes[left:right] = previous
+        if minimum_ms:
+            frames = ceil(minimum_ms / (1000. * frame_sec) - 1e-8)
+            starts, stops = _spans(notes)
+            keep = (notes[starts] >= FIRST_NOTE) & (stops-starts >= frames)
+            notes = np.repeat(np.where(keep, notes[starts], -1), stops-starts).astype(np.int16, copy=False)
+    return PreparedTrack(np.where(notes >= FIRST_NOTE, trend, np.nan), notes, minimum_ms)
+
+
+def _note_times(notes) -> NoteTimes | None:
+    good = notes[notes >= FIRST_NOTE]
+    n = good.size
+    if not n:
+        return None
+    counts = np.bincount(good - FIRST_NOTE, minlength=LAST_NOTE - FIRST_NOTE + 1)
+    cdf = np.cumsum(counts)
+    q5, q95 = np.searchsorted(cdf, ((n * 5 + 99) // 100, (n * 95 + 99) // 100))
+    return NoteTimes(tuple(map(int, counts)), n, int(good.min()), int(good.max()), int(q95 - q5))
+
+
+def _runs(mask):
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    return edges[1::2] - edges[::2]
+
+
+def _difficulty(notes, stats, profile) -> Difficulty:
+    lo, hi, guide = profile
+    voiced = notes >= FIRST_NOTE
+    counts = np.asarray(stats.counts)
+    costs = guide - 5.
+    load = float(counts @ costs) / (5. * stats.voiced)
+    peak = 0.
+    for i in np.flatnonzero((counts > 0) & (costs > 0)):
+        pitch = i + FIRST_NOTE
+        mask = voiced & (notes <= pitch) if pitch <= lo else notes >= pitch
+        runs = _runs(mask)
+        total = int(runs.sum())
+        held = int(runs.max(initial=0)) * FRAME_SEC
+        seconds = total * FRAME_SEC
+        coverage = min(1., total / (.08 * stats.voiced))
+        exposure = min(1., max(held / 1.10, seconds / 4., min(1., seconds / 2.) * coverage))
+        # A marginal low/high note gets less influence if it rarely occurs.
+        # Genuinely extreme notes still matter even at low coverage. Both voice
+        # profiles use this same continuous weighting, with no per-grade gates.
+        severity = min(1., costs[i] / 4.40) ** 2
+        weight = .15 + .85 * max(coverage, severity)
+        support = min(1., seconds / .10)
+        peak = max(peak, costs[i] * weight * support * (.42 + .58 * sqrt(exposure)))
+    spread = max(0., min(1., (stats.core_span - 12) / 12))
+    reference = 5. + peak
+    value = reference + (10. - reference) * (.25 * sqrt(load) + .05 * spread)
+    return Difficulty(max(50, min(100, floor(10. * value + .5))),
+                      np.count_nonzero(voiced & (notes <= lo)) / stats.voiced,
+                      np.count_nonzero(notes >= hi) / stats.voiced)
+
+
+def _ratings(notes, stats) -> SongGrade | None:
+    if stats is None or stats.voiced * FRAME_SEC < MIN_RATING_SEC:
+        return None
+    male, female = (_difficulty(notes, stats, profile) for profile in PROFILES)
+    return SongGrade(male, female, stats.lowest, stats.highest)
+
+
+def rate_melody(lead, *, minimum_ms=DEFAULT_NOTE_MS) -> SongGrade | None:
+    notes = (lead if isinstance(lead, PreparedTrack) else prepare_track(lead, minimum_ms)).notes
+    return _ratings(notes, _note_times(notes))
+
+
+def summarize(lead, harmony=None, *, grade=_AUTO, minimum_ms=DEFAULT_NOTE_MS) -> SongOverview:
+    notes = (lead if isinstance(lead, PreparedTrack) else prepare_track(lead, minimum_ms)).notes
+    primary = _note_times(notes)
+    secondary = None
+    if harmony is not None:
+        other = harmony if isinstance(harmony, PreparedTrack) else prepare_track(harmony, minimum_ms, guard_low=False)
+        secondary = _note_times(other.notes)
+    return SongOverview(primary, secondary, _ratings(notes, primary) if grade is _AUTO else grade)

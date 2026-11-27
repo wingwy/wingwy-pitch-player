@@ -1,0 +1,11 @@
+# Windows x64, CPython 3.12. Core used by the compact exe payload.
+numpy==2.4.6
+scipy==1.18.0
+Pillow==13.0.0
+sounddevice==0.5.5
+soundfile==0.14.0
+cffi==2.1.1
+pycparser==3.12
+typing-extensions==4.16.0
+tkinterdnd2==0.7.0
+pip==26.2.1
