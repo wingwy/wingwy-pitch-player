@@ -13,7 +13,7 @@ import numpy as np
 from config import DEFAULT_NOTE_MS
 from file_identity import file_id, file_stamp
 from pitch_store import duration_ms
-from song_overview import FIRST_NOTE, LAST_NOTE, RATING_VERSION, Difficulty, SongGrade, rate_melody
+from song_overview import FIRST_NOTE, LAST_NOTE, RATING_VERSION, Difficulty, SongGrade, lead_for_rating, rate_melody
 
 DB_NAME = "store.db"
 # MP3/M4A header estimates are only a prefilter; the full audio SHA is always required.
@@ -59,11 +59,13 @@ class GradeStore:
     def for_record(self, record, *, require_save=False, prepared=None):
         if record.mode != "precise":
             return None
-        lead_sha = sha256(np.ascontiguousarray(record.lead, dtype="<f8")).hexdigest()
+        gated_lead = lead_for_rating(record)
+        # The same F0 with different near-silence evidence need not have the same grade.
+        lead_sha = sha256(np.ascontiguousarray(gated_lead, dtype="<f8")).hexdigest()
         key = RATING_VERSION, self.minimum_ms, record.sha256, duration_ms(record.duration), lead_sha
         if prepared is not None and prepared.minimum_ms != self.minimum_ms:
             raise ValueError("音符时长门限与评分缓存不一致。")
-        source = prepared if prepared is not None else record.lead
+        source = prepared if prepared is not None else gated_lead
         calculated = False
         grade = None
         try:

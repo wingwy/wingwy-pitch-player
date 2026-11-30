@@ -32,7 +32,8 @@ from pitch_theme import PALETTES
 from player_options import PROJECT_URL
 from player_ui import GRADE_GOLD
 from selftest import pump
-from song_overview import Difficulty, RATING_LEGEND, RATING_VERSION, prepare_track, summarize
+from song_overview import (Difficulty, LEAD_SILENCE_DBFS, RATING_LEGEND, RATING_VERSION,
+                           lead_for_rating, prepare_track, rate_melody, summarize)
 
 
 def check_scores():
@@ -43,13 +44,13 @@ def check_scores():
     for i, level in ((50, 'D'), (59, 'D'), (60, 'C'), (69, 'C'), (70, 'B'),
                      (79, 'B'), (80, 'A'), (81, 'A'), (89, 'A'), (90, 'S'), (100, 'S')):
         assert Difficulty(i, 0., 0.).level == level
-    edge = summarize(np.repeat([52, 60, 67, 72], [100, 400, 200, 100]))
-    assert (edge.male.low_share, edge.male.high_share) == (1/8, 3/8)
+    edge = summarize(np.repeat([52, 60, 65, 67, 72], [100, 300, 100, 200, 100]))
+    assert (edge.male.low_share, edge.male.high_share) == (1/8, 4/8)  # F4 is included.
     assert (edge.female.low_share, edge.female.high_share) == (1/8, 1/8)
     assert summarize(np.full(300, 57.)).female.low_share == 1.0
-    assert summarize(np.full(600, 67.)).male.level == 'C'  # G4
+    assert summarize(np.full(600, 67.)).male.tenths == 71  # G4 also had the calibration anchor's old 6.9.
     assert summarize(np.full(600, 69.)).male.level == 'A'  # A4 when sung continuously
-    assert summarize(np.full(600, 71.)).male.level == 'A'  # B4
+    assert summarize(np.full(600, 71.)).male.tenths == 91  # Sustained B4, not a passing note.
     assert summarize(np.full(600, 67.)).female.tenths == 50
     assert summarize(np.full(600, 49.)).male.tenths > summarize(np.full(600, 52.)).male.tenths
     assert summarize(np.repeat([41, 84, 88], 300)).male.tenths == summarize(np.repeat([41, 84, 88], 300)).female.tenths == 100
@@ -109,6 +110,46 @@ def check_scores():
     print('[趋势评分] 90/100 ms 边界、间断不误合并、短音/持续音分档及原始数据不变')
 
 
+def check_male_high_register():
+    mid, gap = np.full(3000, 62.), np.full(10, np.nan)
+    c5, b4 = np.full(75, 72.), np.full(75, 71.)
+    repeated = np.r_[c5, gap, c5, gap, c5]
+    brief = rate_melody(np.r_[mid, np.full(20, 72.)]).male
+    held = rate_melody(np.r_[mid, np.full(90, 72.)]).male
+    upper = rate_melody(np.r_[mid, repeated]).male
+    assert brief.tenths < held.tenths < upper.tenths and brief.level != 'S'
+    assert rate_melody(np.r_[mid, np.tile(np.r_[b4, gap], 3)]).male.tenths < upper.tenths
+    fragments = np.tile(np.r_[np.full(25, 72.), gap], 9)
+    fragmented = rate_melody(np.r_[mid, fragments]).male
+    assert fragmented.high_share == upper.high_share and fragmented.tenths < upper.tenths
+    e4 = rate_melody(np.r_[mid[:1400], np.full(1600, 64.), repeated]).male
+    f4 = rate_melody(np.r_[mid[:1400], np.full(1600, 65.), repeated]).male
+    assert e4.high_share == upper.high_share < f4.high_share and e4.tenths < f4.tenths
+    print('[男声高音] 同最高音比累计与持续、同时长比峰值、同峰值比 F4+；短碰 C5 不自动进 S')
+
+
+def check_female_high_register():
+    mid, gap = np.full(3000, 65.), np.full(10, np.nan)
+    a5 = np.full(75, 81.)
+    repeated = np.r_[a5, gap, a5, gap, a5]
+    grade = lambda x: rate_melody(x).female
+    brief = grade(np.r_[mid, np.full(20, 81.)])
+    held = grade(np.r_[mid, np.full(90, 81.)])
+    upper = grade(np.r_[mid, repeated])
+    assert brief.tenths == 73 and brief.tenths < held.tenths < upper.tenths == 91
+    fragments = np.tile(np.r_[np.full(25, 81.), gap], 9)
+    fragmented = grade(np.r_[mid, fragments])
+    assert fragmented.high_share == upper.high_share and fragmented.tenths < upper.tenths
+    lower = grade(np.r_[mid, np.tile(np.r_[np.full(75, 79.), gap], 3)])
+    assert lower.tenths < upper.tenths  # Same duration, G5 instead of A5.
+    b4 = grade(np.r_[mid[:1400], np.full(1600, 71.), gap, repeated])
+    c5 = grade(np.r_[mid[:1400], np.full(1600, 72.), gap, repeated])
+    assert b4.high_share == upper.high_share < c5.high_share and b4.tenths < c5.tenths
+    assert grade(np.r_[mid, gap, np.full(9, 84.)]) == grade(mid)  # Too short to be an effective note.
+    assert grade(np.full(300, 72.)).level != 'S'  # C5 is not the male C5 reference.
+    print('[女声高音] A5 短唱 7.3 与重复 9.1；等累计时长区分连续时长，区分 B4 和 C5 音区')
+
+
 def check_cache(work):
     store = PitchStore(work / 'cache-unit')
     db = GradeStore(store.directory)
@@ -141,15 +182,30 @@ def check_cache(work):
     assert db.for_record(record).high == 72 and short_db.for_record(record).high == 76
     with patch('grade_store.rate_melody', side_effect=AssertionError('different thresholds should both hit')):
         assert db.for_record(record).high == 72 and short_db.for_record(record).high == 76
+    lead_db = np.repeat([-18., LEAD_SILENCE_DBFS - 8.], [150, 150])
+    harmony_db = np.full_like(lead_db, -20.)
+    quiet = replace(record, levels=(lead_db, harmony_db))
+    gated = lead_for_rating(quiet)
+    assert np.isnan(gated[150:]).all() and np.isfinite(quiet.lead).all()
+    assert db.for_record(quiet).high == 60  # Same F0/audio, different effective input to scoring.
+    audible = replace(quiet, levels=(np.maximum(lead_db, LEAD_SILENCE_DBFS), harmony_db))
+    with patch('grade_store.rate_melody', side_effect=AssertionError('same gated F0 should hit')):
+        assert db.for_record(audible) == db.for_record(record)
+    authored = np.zeros_like(lead, dtype=bool)
+    authored[150:292] = True
+    amended = lead.copy()
+    amended[200] = np.nan  # A user's erasure is still a break.
+    prepared = prepare_track(lead_for_rating(quiet, amended, authored=authored), authored=authored)
+    assert np.isnan(prepared.trend[200]) and rate_melody(prepared).high == 72
     assert target.read_bytes() == curve_before and store.index.read_bytes() == index_before
     with closing(sqlite3.connect(db.path)) as conn, conn:
         assert conn.execute('SELECT content FROM existing_data').fetchone() == ('preserved',)
         assert conn.execute('SELECT content FROM song_grades').fetchone() == ('legacy',)
         assert conn.execute(f'SELECT minimum_ms, count(*) FROM {PROFILE_TABLE} WHERE version=? '
-                            'GROUP BY minimum_ms ORDER BY minimum_ms', (RATING_VERSION,)).fetchall() == [(80, 1), (100, 2)]
+                            'GROUP BY minimum_ms ORDER BY minimum_ms', (RATING_VERSION,)).fetchall() == [(80, 1), (100, 3)]
         conn.execute(f'UPDATE {PROFILE_TABLE} SET version=?', (RATING_VERSION - 1,))
     assert db.for_record(changed).letters == 'DD'  # old formula is not accepted as a cache hit
-    print('[评分库] 旧表保留；改名、时长粗筛、SHA 防错配、曲线/版本/时长门限变更与缓存命中通过')
+    print('[评分库] 旧表保留；改名、时长粗筛、SHA 防错配、评分版本、音量/时长门限与手动改音通过')
 
 
 def texts(canvas, tag):
@@ -342,6 +398,8 @@ def run_gui(work, pch, capture, scale, playlist=None):
         lead_db = np.full_like(lead, -12.)
         harmony_db = np.repeat([-42., -22., -22., -120.], [100, 100, 120, 480])
         lead[625:633] = 76.
+        lead[700:735] = 72.
+        lead_db[700:735] = LEAD_SILENCE_DBFS - 8.  # A long enough but inaudible note must not count.
         harmony[650:657] = 80.
         harmony_db[650:657] = -22.  # passes the dB gate, but below the default duration floor
         record = PitchRecord('测试曲.wav', '1'*64, 8., 'precise', lead, harmony, (lead_db, harmony_db))
@@ -422,6 +480,7 @@ def run_gui(work, pch, capture, scale, playlist=None):
             root.update()
             assert chart.palette == PALETTES[theme] == plot.palette and chart.summary == s
             assert np.isnan(plot._curves[0][625:633]).all() and np.isnan(plot._curves[1][650:657]).all()
+            assert np.isnan(plot._curves[0][700:735]).all()
             colors = {chart.itemcget(i, 'fill') for i in chart.find_withtag('distribution-line')}
             assert colors == {chart.palette.melody.line}
         for i in chart.find_withtag('note-62'):
@@ -506,7 +565,7 @@ def run_gui(work, pch, capture, scale, playlist=None):
                     app.load_track(wanted, autoplay=False, prepare=False)
                 else:
                     app.open_pitch_file(sample, autoplay=False)
-                actual = summarize(sample_record.lead, filter_harmony(*sample_record.halo, '-18 dB')
+                actual = summarize(lead_for_rating(sample_record), filter_harmony(*sample_record.halo, '-18 dB')
                                    if sample_record.levels is not None else sample_record.harmony)
                 assert chart.summary == actual, (chart.summary, actual)
                 if capture:
@@ -549,6 +608,8 @@ if __name__ == '__main__':
     if args.capture and not args.pch:
         parser.error('--capture requires --pch')
     check_scores()
+    check_male_high_register()
+    check_female_high_register()
     with tempfile.TemporaryDirectory(prefix='pitch-overview-') as td:
         work = Path(td)
         file_identity.INDEX_PATH = work / 'file_ids.sqlite3'

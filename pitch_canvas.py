@@ -11,6 +11,7 @@ from tkinter import font as tkfont
 
 from config import DEFAULTS, NOTE_NAMES, px
 from pitch_display import JUMP_ST, STYLES, display_track, pixel_median
+from pitch_file import FRAME_SEC
 from pitch_scenery import AmbientScene
 from pitch_theme import BACKDROPS, PALETTES, glow_png
 from player_ui import GRADE_GOLD
@@ -19,8 +20,10 @@ from song_overview import prepare_track
 
 INITIAL_VIEW_SEC = 30.0
 MIN_ZOOM_SEC = 10.0
+EDIT_ZOOM_SEC = 0.6
 DRAG_GRACE_SEC = 2.0
 TRACE_WIDTH = 1.4
+BOX_TOOLS = ("erase_lead", "erase_harmony", "swap")
 
 
 @dataclass
@@ -37,7 +40,7 @@ class PitchCanvas(tk.Canvas):
     C_CURVE = "#2563eb"
     C_HARMONY = "#dc2626"
 
-    def __init__(self, parent, on_seek=None, on_view=None, theme=DEFAULTS["plot_theme"], **kw):
+    def __init__(self, parent, on_seek=None, on_view=None, theme=DEFAULTS["plot_theme"], *, on_edit=None, **kw):
         self.theme = theme if theme in PALETTES else DEFAULTS["plot_theme"]
         self.palette = PALETTES[self.theme]
         kw.setdefault("bg", self.palette.bg)
@@ -56,12 +59,16 @@ class PitchCanvas(tk.Canvas):
         self._meteor_items = {}
         self.on_seek = on_seek
         self.on_view = on_view
+        self.on_edit = on_edit
+        self._edit_tool = self._edit_tracks = None
+        self._edit_xy = []
         self.times = np.zeros(0)
         self.midi = np.zeros(0)
         self.harmony = np.zeros(0)
         self.display_style = DEFAULTS["curve_style"]
         self._note_ms = None
         self._prepared_tracks = None
+        self._authored_tracks = (None, None)
         self._visible_tracks = (True, True)
         self._curves = (self.midi, self.harmony)
         self.duration = 0.0
@@ -82,7 +89,7 @@ class PitchCanvas(tk.Canvas):
         self._follow_resume_at = 0.0
         self._user_y_view = False
 
-        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Configure>", self._on_resize)
         self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_motion)
@@ -123,6 +130,7 @@ class PitchCanvas(tk.Canvas):
         self.midi = np.asarray(midi, dtype=float)
         self.harmony = np.zeros(0) if harmony is None else np.asarray(harmony, dtype=float)
         self._note_ms, self._prepared_tracks = minimum_ms, prepared
+        self._authored_tracks = (None, None)
         self.duration = max(0.0, float(duration))
         self.reveal_t = None if reveal_from is None else float(reveal_from)
         self.playhead = 0.0 if reveal_from is None else float(reveal_from)
@@ -135,6 +143,7 @@ class PitchCanvas(tk.Canvas):
         self.midi = np.full(int(total_frames), np.nan, dtype=float)
         self.harmony = np.full(int(total_frames), np.nan, dtype=float) if has_harmony else np.zeros(0)
         self._note_ms, self._prepared_tracks = minimum_ms, None
+        self._authored_tracks = (None, None)
         previous = self.duration
         self.duration = max(0.0, float(duration))
         self.reveal_t = None if reveal_from is None else float(reveal_from)
@@ -162,6 +171,7 @@ class PitchCanvas(tk.Canvas):
         self.midi = np.zeros(0)
         self.harmony = np.zeros(0)
         self._note_ms, self._prepared_tracks = None, None
+        self._authored_tracks = (None, None)
         self._curves = (self.midi, self.harmony)
         self.redraw()
 
@@ -170,10 +180,30 @@ class PitchCanvas(tk.Canvas):
             self.display_style = style
             self.refresh_display()
 
-    def set_note_tracks(self, minimum_ms, prepared=None):
+    def set_note_tracks(self, minimum_ms, prepared=None, *, authored=None):
         self._note_ms, self._prepared_tracks = minimum_ms, prepared
+        if authored is not None:
+            self._authored_tracks = authored
         if self.midi.size:
             self.refresh_display()
+
+    def set_editing(self, tool, tracks=None):
+        if tool == self._edit_tool and tracks is self._edit_tracks:
+            return
+        changed_view = tracks is not self._edit_tracks
+        self.cancel_edit_gesture()
+        self._press = None
+        self._edit_tool, self._edit_tracks = tool, tracks
+        self.configure(cursor="crosshair")
+        if changed_view:
+            self.refresh_display()
+
+    def cancel_edit_gesture(self):
+        if not self._edit_xy:
+            return False
+        self._edit_xy.clear()
+        self.delete("edit-guide")
+        return True
 
     @property
     def lead_visible(self):
@@ -205,10 +235,17 @@ class PitchCanvas(tk.Canvas):
         self.redraw()
 
     def _prepare_curves(self):
+        if self._edit_tracks is not None:
+            a, b = self._edit_tracks
+            self._curves = (a, b if b is not None else np.zeros(0))
+            return
         step = (self.times[-1] - self.times[0]) / (len(self.times) - 1) if len(self.times) > 1 else 0.01
         raw = self.midi, self.harmony
         if self._note_ms is None:
-            self._curves = tuple(display_track(track, self.display_style, step) for track in raw)
+            def view(track, authored):
+                display = display_track(track, self.display_style, step)
+                return np.where(authored, track, display) if authored is not None else display
+            self._curves = tuple(view(track, authored) for track, authored in zip(raw, self._authored_tracks))
         else:
             if self._prepared_tracks is None:
                 self._prepared_tracks = tuple(prepare_track(track, self._note_ms, guard_low=i == 0, frame_sec=step)
@@ -218,7 +255,7 @@ class PitchCanvas(tk.Canvas):
     def refresh_display(self):
         """数据或显示模式变了才更新绘图数组；平时滚动/缩放只绘制。"""
         self._prepare_curves()
-        if not self._user_y_view:
+        if not self._user_y_view and self._edit_tool is None:
             self._fit_y()
         self.redraw()
 
@@ -236,6 +273,7 @@ class PitchCanvas(tk.Canvas):
         self.y0, self.y1 = max(12.0, lo), min(108.0, hi)
 
     def reset_view(self, *, full=False):
+        self.cancel_edit_gesture()
         duration = self.duration or INITIAL_VIEW_SEC
         self.x0, self.x1 = 0.0, duration if full else min(duration, INITIAL_VIEW_SEC)
         self._user_y_view = False
@@ -248,6 +286,7 @@ class PitchCanvas(tk.Canvas):
     def set_view(self, x0, x1, y0=None, y1=None):
         if not self.duration:
             return
+        self.cancel_edit_gesture()
         span = min(self.duration, max(0.2, x1 - x0))
         self.x0 = max(0.0, min(x0, self.duration - span))
         self.x1 = self.x0 + span
@@ -270,6 +309,8 @@ class PitchCanvas(tk.Canvas):
         new = None if t is None else max(0.0, float(t))
         changed = (self.reveal_t is None) != (new is None)
         self.reveal_t = new
+        if self._edit_tool is not None:
+            return
         if force or changed:
             self._draw_curve()
             if changed:
@@ -328,7 +369,7 @@ class PitchCanvas(tk.Canvas):
 
     def follow(self, t):
         """播放中调用：按当前模式推进视图。返回 True 表示视图变了（曲线要重画）。"""
-        if not self.auto_follow or self._press is not None or not self.duration or t is None:
+        if self._edit_tool is not None or not self.auto_follow or self._press is not None or not self.duration or t is None:
             return False
         span = self.x1 - self.x0
         if span >= self.duration - 0.05:
@@ -524,7 +565,9 @@ class PitchCanvas(tk.Canvas):
         self._traces.clear()
         self._painted_t = None
         n = self.times.size
-        if self.reveal_t is None or n == 0:
+        editing = self._edit_tool is not None
+        revealed = None if editing else self.reveal_t
+        if revealed is None or n == 0:
             self.delete("meteor")
             self._meteor_items.clear()
         if n == 0 or self.x1 <= self.x0:
@@ -544,19 +587,20 @@ class PitchCanvas(tk.Canvas):
         times = self.times[i0:i1]
         xs = (times - x0) / (x1 - x0) * w + ml
         visible = (xs >= ml - 1) & (xs <= ml + w + 1)
-        for role, midi, show in zip(("melody", "harmony"), self._curves, self._visible_tracks):
-            if show and midi.size:
-                self._traces.extend(self._series(times, xs, midi[i0:i1], visible, mt, h, role))
-        if self.reveal_t is None or self.preview_ahead:
-            phase = "plain" if self.reveal_t is None else "preview"
+        for role, midi, show, authored in zip(("melody", "harmony"), self._curves, self._visible_tracks, self._authored_tracks):
+            if (show or editing) and midi.size:
+                manual = authored[i0:i1] if authored is not None else None
+                self._traces.extend(self._series(times, xs, midi[i0:i1], visible, mt, h, role, manual))
+        if revealed is None or self.preview_ahead:
+            phase = "plain" if revealed is None else "preview"
             for trace in self._traces:
                 self._stroke(trace.role, trace.points, phase)
-        if self.reveal_t is not None:
+        if revealed is not None:
             self._paint_played()
         elif self._ph_id:
             self.tag_raise(self._ph_id)
 
-    def _series(self, times, xs, midi, visible, mt, h, role):
+    def _series(self, times, xs, midi, visible, mt, h, role, authored=None):
         y0, y1 = self.y0, self.y1
         ys = (y1 - midi) / (y1 - y0) * h + mt
         valid = np.flatnonzero(visible & np.isfinite(midi) & (ys >= mt) & (ys <= mt + h))
@@ -564,11 +608,16 @@ class PitchCanvas(tk.Canvas):
             return
         # 缺失帧始终留空；平滑/趋势避免在明显的突变之间画斜桥。缩小时先分段再按像素抽稀。
         gaps = (np.diff(valid) > 1) | (np.diff(times[valid]) > 0.06)
-        if self.display_style != "原始":
-            gaps |= np.abs(np.diff(midi[valid])) >= JUMP_ST
+        raw_visible = self._edit_tool is not None or self.display_style == "原始"
+        if not raw_visible:
+            jumps = np.abs(np.diff(midi[valid])) >= JUMP_ST
+            if authored is not None:
+                m = authored[valid]
+                jumps &= ~(m[:-1] & m[1:])
+            gaps |= jumps
         cuts = np.flatnonzero(gaps) + 1
         for group in np.split(valid, cuts):
-            if group.size == 1 and self.display_style != "原始":
+            if group.size == 1 and not raw_visible and (authored is None or not authored[group[0]]):
                 continue
             x, y = xs[group], ys[group]
             t = times[group]
@@ -694,8 +743,54 @@ class PitchCanvas(tk.Canvas):
         self.tag_raise("meteor")
 
     # -- 交互 -------------------------------------------------------------
+    def _on_resize(self, _event):
+        self.cancel_edit_gesture()
+        self.redraw()
+
+    def _edit_point(self, event, *, clamp=False):
+        ml, mt, w, h = self._plot_box()
+        if not (self.times.size and self.duration and w > 1 and h > 1):
+            return None
+        if not clamp and not (ml <= event.x <= ml+w and mt <= event.y <= mt+h):
+            return None
+        return max(ml, min(ml+w, event.x)), max(mt, min(mt+h, event.y))
+
+    def _draw_edit_guide(self):
+        self.delete("edit-guide")
+        a, b = self._edit_xy[0], self._edit_xy[-1]
+        ink = self.palette.harmony if self._edit_tool.endswith("harmony") else self.palette.melody
+        if self._edit_tool in BOX_TOOLS:
+            color = self.palette.head if self._edit_tool == "swap" else ink.line
+            self.create_rectangle(min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]),
+                                  outline=color, width=px(1.3), dash=(5, 3), tags="edit-guide")
+            return
+        if len(self._edit_xy) > 1:
+            self.create_line(*[v for pt in self._edit_xy for v in pt], fill=ink.line, width=px(2), tags="edit-guide")
+        else:
+            self.create_oval(b[0]-2, b[1]-2, b[0]+2, b[1]+2, outline=ink.line, tags="edit-guide")
+
+    def _finish_edit_gesture(self, event):
+        if not self._edit_xy:
+            return
+        ml, mt, w, h = self._plot_box()
+        end = self._edit_point(event, clamp=True)
+        if end is not None and end != self._edit_xy[-1]:
+            self._edit_xy.append(end)
+        if self._edit_tool in BOX_TOOLS:
+            a, b = self._edit_xy[0], self._edit_xy[-1]
+            if a[0] == b[0] or a[1] == b[1]:
+                self.cancel_edit_gesture()
+                return
+        frame_per_px = (self.x1 - self.x0) / (w * FRAME_SEC)
+        midi_per_px = (self.y1 - self.y0) / h
+        points = [(self.x0 / FRAME_SEC + (x-ml)*frame_per_px, self.y1 - (y-mt)*midi_per_px)
+                  for x, y in self._edit_xy]
+        self.cancel_edit_gesture()
+        if self.on_edit is not None:
+            self.on_edit(self._edit_tool, points)
+
     def _on_wheel(self, event):
-        if not self.duration:
+        if not self.duration or self._edit_xy:
             return "break"
         ml, mt, w, h = self._plot_box()
         # 普通滚轮收放时间轴，Shift+滚轮仍只缩放音高轴。
@@ -714,7 +809,8 @@ class PitchCanvas(tk.Canvas):
             anchor = self.x0 + (event.x - ml) / w * (self.x1 - self.x0)
             factor = 0.82 if event.delta > 0 else 1 / 0.82
             span = self.x1 - self.x0
-            new_span = min(self.duration, max(MIN_ZOOM_SEC, span * factor))
+            minimum = EDIT_ZOOM_SEC if self._edit_tool is not None else MIN_ZOOM_SEC
+            new_span = min(self.duration, max(minimum, span * factor))
             if abs(new_span - span) < 1e-8:
                 return "break"
             ratio = (anchor - self.x0) / max(1e-6, span)
@@ -723,11 +819,28 @@ class PitchCanvas(tk.Canvas):
         return "break"
 
     def _on_press(self, event):
+        if self._edit_tool not in (None, "pan"):
+            point = self._edit_point(event)
+            if point is not None:
+                self.focus_set()
+                self._edit_xy = [point]
+                self._draw_edit_guide()
+            return "break"
         self._press = (event.x, event.y, self.x0, self.x1, self.y0, self.y1)
         self._moved = False
         self.configure(cursor="fleur")
 
     def _on_motion(self, event):
+        if self._edit_tool not in (None, "pan"):
+            if self._edit_xy:
+                point = self._edit_point(event, clamp=True)
+                if point is not None and point != self._edit_xy[-1]:
+                    if self._edit_tool in BOX_TOOLS and len(self._edit_xy) == 2:
+                        self._edit_xy[-1] = point
+                    else:
+                        self._edit_xy.append(point)
+                    self._draw_edit_guide()
+            return "break"
         if not self._press or not self.duration:
             return
         px0, py0, vx0, vx1, vy0, vy1 = self._press
@@ -742,6 +855,9 @@ class PitchCanvas(tk.Canvas):
         self.set_view(vx0 + dt, vx1 + dt, vy0 + dm, vy1 + dm)
 
     def _on_release(self, event):
+        if self._edit_tool not in (None, "pan"):
+            self._finish_edit_gesture(event)
+            return "break"
         self.configure(cursor="crosshair")
         if not self._press:
             return
@@ -758,7 +874,9 @@ class PitchCanvas(tk.Canvas):
             if self.on_seek:
                 self.on_seek(max(0.0, min(t, self.duration)))
 
-    def _on_double(self, _event):
+    def _on_double(self, event):
+        if self._edit_tool not in (None, "pan"):
+            return self._on_press(event)
         self._press = None
         self.configure(cursor="crosshair")
         self.reset_view()

@@ -109,6 +109,10 @@ class SpaceSkin:
         self._button("TButton", SURFACE, "#253752", EDGE, TEXT, 7, (10, 6))
         self._button("Accent.TButton", "#2e2856", "#392c5e", "#514077", "#eee3ff", 8, (11, 6))
         self._button("Ghost.TButton", PANEL, "#18283d", PANEL, MUTED, 7, (8, 5))
+        self._button("Edit.TButton", PANEL, "#18283d", PANEL, MUTED, 5, (5, 3), side=23)
+        self._button("Edit.Selected.TButton", "#2e2856", "#392c5e", "#514077", "#eee3ff", 5, (5, 3), side=23)
+        for name in ("Edit.TButton", "Edit.Selected.TButton"):
+            s.configure(name, font=font(11))
         self._button("Shell.TButton", SURFACE, "#253752", EDGE, TEXT, 7, (10, 6), underlay=BG)
         self._button("Shell.Accent.TButton", "#2e2856", "#392c5e", "#514077", "#eee3ff", 8, (11, 6), underlay=BG)
         self._button("Close.TButton", "#222f48", "#2c405c", "#405676", TEXT, 6, (12, 9), underlay=BG, side=24)
@@ -298,6 +302,22 @@ class SpaceSkin:
             elif kind == "female":
                 p.ellipse((24, 10, 72, 58), outline=color, width=8)
                 line([(12, 14.5), (12, 22)]); line([(7.5, 18.5), (16.5, 18.5)])
+            elif kind == "pencil":
+                poly([(3, 21), (5, 14), (16, 3), (21, 8), (10, 19)])
+            elif kind == "pan":
+                line([(3, 12), (21, 12)]); line([(12, 3), (12, 21)])
+                line([(6, 9), (3, 12), (6, 15)]); line([(18, 9), (21, 12), (18, 15)])
+                line([(9, 6), (12, 3), (15, 6)]); line([(9, 18), (12, 21), (15, 18)])
+            elif kind == "eraser":
+                line([(3, 14), (12, 4), (21, 11), (13, 21), (10, 21), (3, 15), (3, 14)])
+                line([(7.5, 9), (16, 16.5)]); line([(13, 21), (21, 21)])
+            elif kind == "swap-box":
+                line([(3, 4), (21, 4), (21, 20), (3, 20), (3, 4)])
+                line([(6, 9), (17, 9), (15, 7)]); line([(18, 15), (7, 15), (9, 17)])
+            elif kind in ("undo", "redo"):
+                mirror = (lambda pts: [(24-x, y) for x, y in pts]) if kind == "redo" else (lambda pts: pts)
+                line(mirror([(4, 10), (13, 10), (17, 11), (19, 14), (19, 17), (16, 20), (13, 20)]))
+                line(mirror([(8, 5), (3, 10), (8, 15)]))
             elif kind == "alert":
                 p.ellipse((7, 7, 89, 89), outline=color, width=7)
                 rect(11, 6, 2, 7)

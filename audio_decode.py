@@ -34,10 +34,13 @@ def _resolve_source(path):
     import soundfile as sf
 
     path = os.fspath(path)
-    try:
-        header = sf.info(path)
-    except (OSError, RuntimeError, ValueError):
-        header = None
+    mp4 = path.lower().endswith(".mp4")
+    header = None
+    if not mp4:  # A video container is never sent to the playback or pitch engine.
+        try:
+            header = sf.info(path)
+        except (OSError, RuntimeError, ValueError):
+            pass
     is_mp3 = header.format == "MP3" if header is not None else path.lower().endswith(".mp3")
     if header is not None and not is_mp3:
         return path, header
@@ -52,9 +55,11 @@ def _resolve_source(path):
         pending = os.path.join(tmp, "audio.wav")
         pcm_args = ["-c:a", "pcm_f32le"] if is_mp3 else ["-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le"]
         cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", path,
-               "-vn", *pcm_args, pending]
+               "-vn", "-sn", "-dn", *pcm_args, pending]
         proc = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW, check=False)
         if proc.returncode != 0 or not (os.path.isfile(pending) and os.path.getsize(pending) > 44):
+            if mp4:
+                raise RuntimeError("无法提取 MP4 音轨：视频可能没有可用的音频流，或音轨损坏。")
             raise RuntimeError("ffmpeg 解码失败，文件可能损坏或格式不支持。")
         if not os.path.isfile(out) or os.path.getsize(out) <= 44:
             try:
@@ -113,6 +118,14 @@ def np_mean(data):
 def probe_duration(path: str) -> float:
     """取时长：优先 soundfile，否则 ffprobe 式解析 ffmpeg 输出。"""
     import soundfile as sf
+    if os.fspath(path).lower().endswith(".mp4"):
+        # Playlist scans must not extract all videos. Use an existing audio
+        # cache if possible; otherwise the container duration is just an estimate.
+        cached = os.path.join(DECODE_DIR, _key(os.fspath(path)) + ".wav")
+        try:
+            return float(sf.info(cached).duration)
+        except (OSError, RuntimeError, ValueError):
+            pass
     try:
         return float(sf.info(path).duration)
     except Exception:

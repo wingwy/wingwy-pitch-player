@@ -20,17 +20,18 @@ LIMIT = 100_000_000  # stricter than GitHub's 100 MiB per git file
 # Only the ordinary PortAudio DLL is used by the player; do not ship the ASIO SDK build.
 ASIO = 'Lib/site-packages/_sounddevice_data/portaudio-binaries/libportaudio64bit-asio.dll'
 APP = (
-    'audio_decode.py', 'audio_eq.py', 'audio_player.py', 'config.py', 'f0_engine.py', 'file_identity.py', 'grade_batch.py', 'grade_store.py', 'harmony_gate.py',
-    'lyrics_lrc.py', 'pitch_analysis.py', 'pitch_canvas.py', 'pitch_display.py', 'pitch_distribution.py', 'pitch_file.py', 'pitch_store.py',
+    'audio_decode.py', 'audio_eq.py', 'audio_player.py', 'config.py', 'f0_engine.py', 'file_identity.py', 'grade_batch.py', 'grade_store.py', 'harmony_gate.py', 'harmony_suspect.py',
+    'lyrics_lrc.py', 'pitch_analysis.py', 'pitch_canvas.py', 'pitch_display.py', 'pitch_distribution.py', 'pitch_edit.py', 'pitch_file.py', 'pitch_store.py',
     'pitch_player.py', 'pitch_player.pyw', 'pitch_player.ico',
     'pitch_scenery.py', 'pitch_separation.py', 'pitch_shift.py', 'pitch_theme.py', 'player_environment.py', 'player_options.py',
     'player_ui.py', 'playlist_io.py', 'rmvpe_model.py', 'runtime_assets.py', 'runtime_env.py', 'runtime_paths.py', 'song_overview.py', 'stem_cache.py',
     'requirements-core.txt', 'requirements-pyin.txt', '发布说明.md', 'docs/第三方声明.md', 'docs/运行时来源.md',
 )
-SOURCE = APP + ('build_exe.py', 'exe_launcher.py', 'selftest.py', 'selftest_modes.py', 'selftest_pch.py', 'selftest_overview.py',
+SOURCE = APP + ('build_exe.py', 'exe_launcher.py', 'selftest.py', 'selftest_modes.py', 'selftest_pch.py', 'selftest_overview.py', 'selftest_harmony.py', 'selftest_edit.py',
                'README.md', 'CHANGELOG.md', 'requirements-build.txt', 'requirements.txt', 'requirements-separation.txt',
                '.gitignore', 'tools/rubberband/README.md', 'docs/进阶说明.md', 'docs/歌曲难度说明.md',
-               'docs/pitch-player.png', 'docs/pitch-settings.png', 'docs/pitch-harmony.png', 'docs/pitch-runtime.png')
+               'docs/pitch-edit-v1.1.png', 'docs/pitch-player.png', 'docs/pitch-settings.png',
+               'docs/pitch-harmony.png', 'docs/pitch-runtime.png')
 
 
 def digest(path):
@@ -71,6 +72,18 @@ def reuse_core_archive(source, dest):
                     continue
                 with existing.open(member) as inp, out.open(member, 'w') as target:
                     shutil.copyfileobj(inp, target, 256*1024)
+
+def compatible_core(original, clean):
+    """An opt-in preview may reuse installed add-ons from the same core sans ASIO."""
+    with zipfile.ZipFile(original) as old, zipfile.ZipFile(clean) as new:
+        old_names, new_names = set(old.namelist()), set(new.namelist())
+        if old_names - {ASIO} != new_names or ASIO in new_names:
+            raise ValueError('旧基础运行时与新包不兼容。')
+        for name in new_names:
+            with old.open(name) as a, new.open(name) as b:
+                if hashlib.file_digest(a, 'sha256').digest() != hashlib.file_digest(b, 'sha256').digest():
+                    raise ValueError(f'旧基础运行时包含不同版本的文件：{name}')
+    return digest(original)
 
 
 def canonical(name):
@@ -151,6 +164,8 @@ def build(a):
                 shutil.copy2(core,a.core_zip)
         print(f'压缩基础运行时：{core.stat().st_size:,} bytes',flush=True)
         sums = {k:digest(stage/(k+'.zip')) for k in ('app','core')}
+        if a.compatible_installed_core:
+            sums['compatible_installed_core'] = compatible_core(a.compatible_installed_core, core)
         (stage/'payload.json').write_text(json.dumps(sums),encoding='utf-8')
         params = [sys.executable,'-X','utf8','-B','-m','PyInstaller','--noconfirm','--clean','--noupx',
                   '--onefile','--windowed','--name','PitchPlayer','--icon',str(BASE/'pitch_player.ico'),
@@ -176,6 +191,7 @@ if __name__ == '__main__':
     p.add_argument('--python-dir', type=Path, required=True, help='clean Windows amd64 CPython 3.12 base (uv Python install)')
     p.add_argument('--reuse-core-env', type=Path, help='copy only pinned wheels from an existing verified environment (optional)')
     p.add_argument('--core-zip', type=Path, help='reuse a previously built trusted core ZIP (optional)')
+    p.add_argument('--compatible-installed-core', type=Path, help='private preview: verified equivalent old core whose installed add-ons can be reused')
     p.add_argument('--output', type=Path, default=BASE/'release'/'github-candidate')
     p.add_argument('--work-dir', type=Path, default=Path(tempfile.gettempdir()))
     build(p.parse_args())

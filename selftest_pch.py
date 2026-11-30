@@ -135,7 +135,7 @@ def run(tmp):
         print('[音高库] 毫秒预筛、完整 SHA-256、三列索引、同名异曲和损坏 PCH 均验证')
         with patch('pitch_player.filedialog.asksaveasfilename', return_value=str(sidecar)) as picker:
             app.btn_export_pitch.invoke()
-            assert picker.call_args.kwargs['initialfile'] == sidecar.name
+            assert picker.call_args.kwargs['initialfile'] == sidecar.stem + '_导出.pch'
         assert sidecar.stat().st_size < len(original)
         assert read_pitch(sidecar).sha256 == digest
         assert matching_audio(sidecar, read_pitch(sidecar)) == song

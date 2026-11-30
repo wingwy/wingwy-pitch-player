@@ -37,6 +37,7 @@ class PitchRecord:
     lead: np.ndarray
     harmony: np.ndarray | None = None
     levels: tuple[np.ndarray, np.ndarray] | None = None
+    suspects_filtered: bool = False
 
     @property
     def frames(self):
@@ -72,6 +73,9 @@ def _check_meta(meta):
             or not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(mode, str)
             or mode not in PITCH_MODES or type(meters) is not bool or (meters and mode != "precise")):
         raise ValueError("PCH 的曲目信息或轨道类型无效。")
+    filtered = meta.get("suspects_filtered", False)
+    if type(filtered) is not bool or (filtered and mode != "precise"):
+        raise ValueError("PCH 的疑似串音筛选标记无效。")
     return 1 + (mode == "precise") + 2 * meters, count
 
 
@@ -115,7 +119,8 @@ def read_pitch(path):
     data = np.frombuffer(raw, dtype=_DTYPE).reshape(channels, count)
     _check_arrays(data, meta["meters"])
     return PitchRecord(meta["audio"], meta["sha256"], meta["duration"], meta["mode"], data[0],
-                       data[1] if channels > 1 else None, (data[2], data[3]) if meta["meters"] else None)
+                       data[1] if channels > 1 else None, (data[2], data[3]) if meta["meters"] else None,
+                       meta.get("suspects_filtered", False))
 
 
 def write_pitch(path, record, *, audio_name=None, expected=_ANY):
@@ -124,6 +129,8 @@ def write_pitch(path, record, *, audio_name=None, expected=_ANY):
     meta = {"version": 1, "audio": record.audio_name if audio_name is None else audio_name,
             "sha256": record.sha256, "duration": record.duration, "mode": record.mode,
             "frame_us": FRAME_US, "frames": record.frames, "meters": record.levels is not None}
+    if record.suspects_filtered:
+        meta["suspects_filtered"] = True  # Optional field; v1 readers can still open these curves.
     channels, count = _check_meta(meta)
     data = np.asarray((record.lead, *(record.halo or ())), dtype=_DTYPE, order="C")
     if data.shape != (channels, count):

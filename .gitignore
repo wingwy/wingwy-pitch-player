@@ -36,6 +36,7 @@ __pycache__/
 *.wav
 *.mp3
 *.m4a
+*.mp4
 *.flac
 *.lrc
 *.pch

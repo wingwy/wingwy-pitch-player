@@ -17,7 +17,7 @@ TOOL_DIR = DATA_ROOT / "tools"
 SETTINGS_FILE = DATA_ROOT / "settings.json"
 APP_NAME = "音高播放器"
 APP_ENGLISH = "Pitch Player"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 APP_AUTHOR = "wingwy"
 APP_ICON = Path(BASE) / "pitch_player.ico"
 
@@ -37,7 +37,7 @@ MODE_MODELS = {"quick": (), "mdx": ("mdx_model",), "precise": ("vocal_model", "h
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac",
              ".mp4", ".wma", ".aiff", ".alac", ".webm", ".ac3")
 OPEN_FILETYPES = [
-    ("音频和音高文件", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.wma *.mp4 *.webm *.pch"),
+    ("音频、MP4 和音高文件", "*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.wma *.mp4 *.webm *.aiff *.alac *.ac3 *.pch"),
     ("音高文件", "*.pch"),
     ("所有文件", "*.*"),
 ]
@@ -48,6 +48,7 @@ DEFAULTS = {
     "vocal_model": "models/model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "harmony_model": "models/bs_roformer_karaoke_frazer_becruily.ckpt",
     "harmony_gate": "-18 dB",
+    "hide_suspect_harmony": False,
     "note_length": f"{DEFAULT_NOTE_MS} ms",
     "show_lead": True,
     "show_harmony": True,
@@ -84,7 +85,7 @@ FOLLOW_MODES = ["翻页", "实时"]
 TICK_CHOICES = [f"{n} ms" for n in (1, 5, 10, 16, 20, 33, 50)]
 TICK_MIN, TICK_MAX = 1, 200
 SAVED_KEYS = ("pitch_mode", "standard_method", "precise_method", *MODEL_FIELDS, "tick_ms", "harmony_gate", "note_length",
-              "show_lead", "show_harmony", "curve_style", "show_log",
+              "show_lead", "show_harmony", "hide_suspect_harmony", "curve_style", "show_log",
               "show_lyrics", "reveal", "preview_ahead", "plot_theme", "loop_mode", "shuffle", "eq_enabled", "eq_preset", "eq_gains",
               "runtime_intro_seen", "runtime_check_state", "save_stems")
 
@@ -170,7 +171,7 @@ def load_settings() -> dict:
         result.pop("loop_mode", None)
     if result.get("runtime_check_state") not in ("unchecked", "missing", "ready"):
         result.pop("runtime_check_state", None)
-    for k in ("show_log", "show_lyrics", "show_lead", "show_harmony", "reveal", "preview_ahead", "shuffle",
+    for k in ("show_log", "show_lyrics", "show_lead", "show_harmony", "hide_suspect_harmony", "reveal", "preview_ahead", "shuffle",
               "eq_enabled", "runtime_intro_seen", "save_stems"):
         if isinstance(data.get(k), bool):
             result[k] = data[k]

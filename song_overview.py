@@ -13,7 +13,7 @@ from pitch_file import FRAME_SEC
 
 # Match the visible pitch canvas (C0–C8). These are note bins, not pitch classes.
 FIRST_NOTE, LAST_NOTE = 12, 108
-RATING_VERSION = 6
+RATING_VERSION = 9
 RATING_LEVELS = "DCBAS"
 RATING_LEGEND = "  ·  ".join(
     f"{level} {name} {5+i:.1f}–{(10.0 if level == 'S' else 5.9+i):.1f}"
@@ -25,6 +25,7 @@ LOW_HOLD_FRAMES = 40
 LOW_REPEAT_FRAMES = 16
 LOW_REPEAT_SPACING = 100
 NOTE_SUPPORT_SEC = .11  # Trend smoothing that can retain a 60 ms plateau.
+LEAD_SILENCE_DBFS = -70.0  # Absolute near-silence, not the relative harmony gate.
 _AUTO = object()
 
 
@@ -45,6 +46,23 @@ PROFILES = (
                            ("B4", 5.), ("C5", 5.65), ("D5", 6.25), ("E5", 6.90), ("F5", 7.45),
                            ("G5", 8.25), ("A5", 8.90), ("B5", 9.45), ("C6", 9.65), ("E6", 10.))),
 )
+
+
+@dataclass(frozen=True)
+class _UpperBand:
+    start: int
+    targets: tuple[float, ...]  # Reference at full exposure, per semitone from start.
+    blend_from: int
+    blend_to: int
+
+
+# Engineering references, not physiological register boundaries. Keep the v8 male calibration.
+_MALE_UPPER = _UpperBand(note_to_midi("F4"),
+                         (5.75, 6.45, 7.10, 7.75, 8.45, 8.85, 9.20, 9.65, 9.78, 9.89, 9.95, 10.),
+                         75, 80)
+_FEMALE_UPPER = _UpperBand(note_to_midi("C5"),
+                           (6.20, 6.55, 6.90, 7.30, 7.75, 8.20, 8.65, 9.10, 9.40, 9.70, 9.82, 9.90, 9.95, 9.98, 10.),
+                           60, 70)
 
 
 def note_name(note: int) -> str:
@@ -163,11 +181,23 @@ def _spans(labels):
     return edges[:-1], edges[1:]
 
 
+def lead_for_rating(record, lead=None, *, authored=None):
+    """Use aligned lead RMS if present. A PCH without meters has no level evidence."""
+    lead = record.lead if lead is None else lead
+    if record.levels is None:
+        return lead
+    quiet = record.levels[0] < LEAD_SILENCE_DBFS
+    if authored is not None:
+        quiet &= ~authored
+    return np.where(quiet, np.nan, lead) if quiet.any() else lead
+
+
 @dataclass(frozen=True)
 class PreparedTrack:
     trend: np.ndarray
     notes: np.ndarray
     minimum_ms: int
+    authored: np.ndarray | None = None
 
     def view(self, raw, style, frame_sec=FRAME_SEC):
         if style == "趋势":
@@ -175,18 +205,22 @@ class PreparedTrack:
         if style == "原始" and not self.minimum_ms:
             return raw  # An explicit way to inspect the unmodified F0.
         masked = np.where(self.notes >= FIRST_NOTE, raw, np.nan)
-        return contour(masked, style, frame_sec, max_support_sec=NOTE_SUPPORT_SEC)
+        display = contour(masked, style, frame_sec, max_support_sec=NOTE_SUPPORT_SEC)
+        return display if self.authored is None else np.where(self.authored, masked, display)
 
 
-def prepare_track(track, minimum_ms=DEFAULT_NOTE_MS, *, guard_low=True, frame_sec=FRAME_SEC):
+def prepare_track(track, minimum_ms=DEFAULT_NOTE_MS, *, guard_low=True, frame_sec=FRAME_SEC, authored=None):
     """Make one time-aligned note mask shared by precise plots, distribution and scores."""
     raw = np.asarray(track, dtype=float)
     bins = _notes(raw)
     valid = bins >= FIRST_NOTE
     if guard_low:
-        valid &= ~_low_rejections(bins)
+        reject = _low_rejections(bins)
+        valid &= ~(reject if authored is None else reject & ~authored)
     source = np.where(valid, raw, np.nan)
     trend = contour(source, "趋势", frame_sec, max_support_sec=NOTE_SUPPORT_SEC)
+    if authored is not None:
+        trend[authored] = source[authored]
     if minimum_ms:
         # If the smoother swallowed a brief pitch jump, don't show that jump
         # in Raw or use its frames to lengthen the surrounding note.
@@ -199,6 +233,7 @@ def prepare_track(track, minimum_ms=DEFAULT_NOTE_MS, *, guard_low=True, frame_se
             # A shallow crossing of the rounding boundary that returns to the same
             # pitch is often vibrato. A real jump, silence or full semitone is not bridged.
             if (pitch >= FIRST_NOTE and previous >= FIRST_NOTE and abs(pitch-previous) == 1
+                    and (authored is None or not authored[left:right].any())
                     and notes[right] == previous and (right-left)*frame_sec <= .15 + 1e-9
                     and np.max(np.abs(trend[left:right] - previous)) <= .68):
                 notes[left:right] = previous
@@ -206,8 +241,15 @@ def prepare_track(track, minimum_ms=DEFAULT_NOTE_MS, *, guard_low=True, frame_se
             frames = ceil(minimum_ms / (1000. * frame_sec) - 1e-8)
             starts, stops = _spans(notes)
             keep = (notes[starts] >= FIRST_NOTE) & (stops-starts >= frames)
-            notes = np.repeat(np.where(keep, notes[starts], -1), stops-starts).astype(np.int16, copy=False)
-    return PreparedTrack(np.where(notes >= FIRST_NOTE, trend, np.nan), notes, minimum_ms)
+            keep_frames = np.repeat(keep, stops-starts)
+            if authored is not None:
+                # Measure a freehand slide as one continuous phrase; never bridge an erasure.
+                edges = np.flatnonzero(np.diff(np.r_[False, authored & (notes >= FIRST_NOTE), False]))
+                for left, right in zip(edges[::2], edges[1::2]):
+                    if right - left >= frames:
+                        keep_frames[left:right] = True
+            notes = np.where(keep_frames, notes, -1).astype(np.int16, copy=False)
+    return PreparedTrack(np.where(notes >= FIRST_NOTE, trend, np.nan), notes, minimum_ms, authored)
 
 
 def _note_times(notes) -> NoteTimes | None:
@@ -257,10 +299,57 @@ def _difficulty(notes, stats, profile) -> Difficulty:
                       np.count_nonzero(notes >= hi) / stats.voiced)
 
 
+def _male_tenths(tenths):
+    """Small monotone calibration of existing displayed scores (max +0.2)."""
+    if not 60 < tenths < 75:
+        return tenths
+    # 6.0 -> 6.0, 6.9 -> 7.1, 7.5 -> 7.5. Round only the uplift.
+    uplift = 2 * (tenths - 60) / 9 if tenths <= 69 else 2 * (75 - tenths) / 6
+    return tenths + floor(uplift + .5)
+
+
+def _upper_rating(notes, stats, base, profile):
+    """Refine a voice's upper-register rating using supported pitch and time.
+
+    Both peak and upper tessitura grow with evidence. Adjacent high notes can
+    form a phrase, but silence and notes below the threshold break the hold.
+    """
+    start = profile.start - FIRST_NOTE
+    counts = stats.counts
+    total_high = sum(counts[start:])
+    share = total_high / stats.voiced
+    if not total_high or base.tenths <= profile.blend_from:
+        return Difficulty(base.tenths, base.low_share, share)
+
+    def saturation(ratio):
+        return sqrt(min(1., ratio))
+
+    high_hold = _runs(notes >= profile.start).max(initial=0) * FRAME_SEC
+    tessitura = (.60 * saturation(share / .35) + .25 * saturation(total_high * FRAME_SEC / 30.)
+                 + .15 * saturation(high_hold / 2.))
+    peak = 5.
+    for i in range(start, stats.highest - FIRST_NOTE + 1):
+        if not counts[i]:
+            continue
+        runs = _runs(notes >= i + FIRST_NOTE)
+        held, seconds = runs.max(initial=0) * FRAME_SEC, runs.sum() * FRAME_SEC
+        supported = .60 * saturation(held / .90) + .40 * saturation(seconds / 2.50)
+        target = profile.targets[min(i - start, len(profile.targets) - 1)]
+        peak = max(peak, 5. + (target - 5.) * (.22 + .64 * supported + .14 * tessitura))
+
+    # Blend into the base score rather than adding a fixed high-note bonus.
+    blend = min(1., (base.tenths - profile.blend_from) / (profile.blend_to - profile.blend_from))
+    tenths = floor(base.tenths + blend * max(0., 10. * peak - base.tenths) + .5)
+    return Difficulty(min(100, tenths), base.low_share, share)
+
+
 def _ratings(notes, stats) -> SongGrade | None:
     if stats is None or stats.voiced * FRAME_SEC < MIN_RATING_SEC:
         return None
     male, female = (_difficulty(notes, stats, profile) for profile in PROFILES)
+    male = Difficulty(_male_tenths(male.tenths), male.low_share, male.high_share)
+    male = _upper_rating(notes, stats, male, _MALE_UPPER)
+    female = _upper_rating(notes, stats, female, _FEMALE_UPPER)
     return SongGrade(male, female, stats.lowest, stats.highest)
 
 

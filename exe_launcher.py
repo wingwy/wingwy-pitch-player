@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -53,6 +54,22 @@ def unpack(source, parent, digest, entry):
     return target
 
 
+def installed_compatible_core(home, digest):
+    # Trusted build-time compatibility ID, optional in private previews. Never
+    # unpack the old archive or substitute a different installation on disk.
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        return None
+    folder = home/'runtime'/digest[:20]
+    base = folder/'python.exe'
+    try:
+        if base.is_file() and (folder/'ready.sha256').read_text(encoding='ascii').strip() == digest:
+            if active_python(home, base) != base:
+                return base
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path, help='override the writable directory next to the EXE (testing)')
@@ -79,7 +96,9 @@ def main():
         raise OSError(f'无法写入播放器目录：\n{home}\n请将 PitchPlayer.exe 移到可写目录后重试。') from exc
     bundle = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
     manifest = json.loads((bundle/'payload.json').read_text(encoding='utf-8'))
-    base = unpack(bundle/'core.zip', home/'runtime', manifest['core'], 'python.exe')/'python.exe'
+    base = installed_compatible_core(home, manifest.get('compatible_installed_core'))
+    if base is None:
+        base = unpack(bundle/'core.zip', home/'runtime', manifest['core'], 'python.exe')/'python.exe'
     app = unpack(bundle/'app.zip', home/'app', manifest['app'], 'pitch_player.pyw')
     py = active_python(home, base)
     env = child_env(py, home)

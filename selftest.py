@@ -514,7 +514,8 @@ def check_settings_chrome(app):
         if "text" in node.keys():
             by_text[node.cget("text")] = node
         nodes.extend(node.winfo_children())
-    assert all(by_text[t].winfo_ismapped() for t in ("版本 1.0", "Pitch Player  ·  作者：wingwy", "开源致谢", ABOUT_RELATION, "RVC ↗", "Applio ↗"))
+    assert all(by_text[t].winfo_ismapped() for t in (f"版本 {CFG.APP_VERSION}", "Pitch Player  ·  作者：wingwy",
+                                                  "开源致谢", ABOUT_RELATION, "RVC ↗", "Applio ↗"))
     with patch("player_options.webbrowser.open") as opened:
         for label, _, url in OPEN_SOURCE:
             by_text[f"{label} ↗"].invoke()
@@ -559,7 +560,7 @@ def check_settings_chrome(app):
 def check_monitor_and_lyrics(app):
     app.stop_play()
     app.on_volume(0)
-    assert app.root.title() == "音高播放器" and app.header._subtitle == "Pitch Player"
+    assert app.root.title() == f"{CFG.APP_NAME} V{CFG.APP_VERSION}" and app.header._subtitle == "Pitch Player"
     assert app.btn_lyrics.winfo_x() > app.mode_badge.winfo_x()
     assert app.transpose_combo.winfo_rootx() < app.theme_combo.winfo_rootx()
     assert tuple(app.transpose_combo.cget("values")) == KEY_VALUES and len(KEY_VALUES) == 25

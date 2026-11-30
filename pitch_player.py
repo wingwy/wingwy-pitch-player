@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 
@@ -28,12 +28,16 @@ from file_identity import file_id, file_stamp
 from grade_batch import GradeBatch
 from grade_store import GradeStore, playlist_grade
 from harmony_gate import filter_harmony
+from harmony_suspect import ROLES as SUSPECT_ROLES, suspect_frames
 from lyrics_lrc import LyricTimeline, read_sidecar
 from pitch_analysis import AnalysisJob, pitch_store
 from pitch_canvas import PitchCanvas
 from pitch_display import STYLES as CURVE_STYLES
 from pitch_distribution import PitchDistribution
+from pitch_edit import (PitchEdits, applicable_suspects, export_record, harmony_at_level, harmony_without_suspects,
+                        manual_mask, working_tracks)
 from pitch_file import EXT as PCH_EXT, FRAME_SEC as PCH_STEP, matching_audio, write_pitch
+from pitch_separation import SEP_SR
 from pitch_shift import KEY_VALUES, LIMIT as TRANSPOSE_LIMIT, key_label
 from pitch_store import duration_ms, read_stamped_pitch
 from pitch_theme import PALETTES
@@ -41,10 +45,10 @@ from player_environment import RuntimeTasks
 from player_options import FieldHelp, PlayerOptions
 from player_ui import (BG, CYAN, DIM, EDGE, FIELD, ICE, RED, TEXT, VIOLET, GradeTreeview,
                        LineSlider, SpaceSkin, StarBanner, dark_notice, font)
-from song_overview import RATING_LEGEND, prepare_track, summarize
+from song_overview import RATING_LEGEND, lead_for_rating, prepare_track, rate_melody, summarize
 import f0_engine
 import playlist_io
-from stem_cache import LABELS as STEM_LABELS, StemWorkspace, export_stems
+from stem_cache import LABELS as STEM_LABELS, StemBundle, StemWorkspace, export_stems
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -81,6 +85,9 @@ class App:
         self._saving_stems = set()
         self._pitch_record = None
         self._pitch_file = None  # (path, stamp) of the loaded or saved PCH
+        self._pitch_edits = None
+        self._edit_mode = tk.BooleanVar(master=root, value=False)
+        self._edit_tool = "pan"
         self._record_grade = None
         self._prepared_tracks = None
         self._grade_pending = []
@@ -89,6 +96,12 @@ class App:
         self._grade_update = None
         self._grade_update_started = False
         self._raw_harmony = None
+        self._suspect_job = None
+        self._suspect_mask = None
+        self._suspect_split = None
+        self._suspect_problem = ""
+        self._pending_pitch_export = None
+        self.suspect_status = tk.StringVar(master=root, value="")
         self._lyrics = LyricTimeline()
         self._settings_win = None
         self._eq_save_id = None
@@ -100,6 +113,7 @@ class App:
         self._scrubbing = False
         self._was_playing = False
         self._closed = False
+        self._ui_pump_id = None
         self.ui_q = queue.Queue()
         self._runtime_tasks = RuntimeTasks(self)
         self._log_buf = []
@@ -154,7 +168,7 @@ class App:
 
     def _build_layout(self):
         root = self.root
-        root.title(CFG.APP_NAME)
+        root.title(f"{CFG.APP_NAME} V{CFG.APP_VERSION}")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         minw, minh = min(px(1000), sw-px(32)), min(px(650), sh-px(80))
         w, h = max(minw, min(int(sw*.89), px(1550))), max(minh, min(int(sh*.87), px(880)))
@@ -253,14 +267,18 @@ class App:
 
         right = ttk.Frame(main, padding=(px(9), px(7), px(9), px(6)))
         main.add(right, weight=1)
-        tools = ttk.Frame(right)
+        tools = self._curve_toolbar = ttk.Frame(right)
         tools.pack(fill="x", pady=(0, px(6)))
-        ttk.Checkbutton(tools, text="播放高亮", variable=self.v["reveal"],
+        self._view_tools = ttk.Frame(tools)
+        self._view_tools.pack(side="left")
+        ttk.Checkbutton(self._view_tools, text="播放高亮", variable=self.v["reveal"],
                         command=self.on_reveal_toggle).pack(side="left")
-        ttk.Checkbutton(tools, text="自动跟随", variable=self.v["follow"],
-                        command=self.on_follow_toggle).pack(side="left", padx=(px(12), 0))
-        ttk.Button(tools, text="全曲视图", style="Ghost.TButton",
-                   command=self.pitch_canvas_reset).pack(side="left", padx=(px(12), 0))
+        ttk.Checkbutton(self._view_tools, text="自动跟随", variable=self.v["follow"],
+                        command=self.on_follow_toggle).pack(side="left", padx=(px(8), 0))
+        ttk.Button(self._view_tools, text="全曲视图", style="Ghost.TButton",
+                   command=self.pitch_canvas_reset).pack(side="left", padx=(px(8), 0))
+        self.edit_toggle = ttk.Checkbutton(tools, text="编辑模式", variable=self._edit_mode, command=self._toggle_editor)
+        self.edit_toggle.pack(side="left", padx=(px(8), 0))
         self.curve_legend = ttk.Frame(tools)
         self.curve_legend.pack(side="right")
         self.lbl_lead = ttk.Label(self.curve_legend, text="━ 主旋律", foreground=CYAN, style="Hint.TLabel")
@@ -272,7 +290,10 @@ class App:
         for control in (self.check_lead, self.check_harmony):
             control.bind("<Return>", lambda event: event.widget.invoke())
 
-        self.pitch_canvas = PitchCanvas(right, on_seek=self.seek, theme=self.v["plot_theme"].get(), height=px(300))
+        self.edit_bar = ttk.Frame(tools)
+        self._build_edit_bar()
+        self.pitch_canvas = PitchCanvas(right, on_seek=self.seek, on_edit=self._apply_edit,
+                                       theme=self.v["plot_theme"].get(), height=px(300))
         self.pitch_canvas.ambient.set_playback(lambda: (self.player.playing and not self._scrubbing, self.player.listened_seconds))
         voice_bar = self._voice_bar = ttk.Frame(right)
         voice_bar.pack(side="bottom", fill="x", pady=(px(7), 0))
@@ -298,6 +319,7 @@ class App:
         self._overview_layout = None
         voice_bar.bind("<Configure>", self._place_song_distribution)
         self.pitch_canvas.pack(fill="both", expand=True)
+        self._sync_edit_ui()
 
         footer = ttk.Frame(outer, style="Shell.TFrame")
         footer.grid(row=1, column=0, sticky="ew", pady=(px(7), 0))
@@ -413,7 +435,7 @@ class App:
                 self._log(f"[提示] 拖放注册失败：{exc}")
 
     def add_files(self):
-        paths = filedialog.askopenfilenames(parent=self.root, title="打开音频或音高文件", filetypes=OPEN_FILETYPES)
+        paths = filedialog.askopenfilenames(parent=self.root, title="打开音频、MP4 或音高文件", filetypes=OPEN_FILETYPES)
         if paths:
             self.open_inputs(paths)
 
@@ -459,7 +481,8 @@ class App:
         if original and not paths:
             self._set_status(f"播放列表中 {missing} 首文件找不到。")
             return
-        self.clear_list(save=False)
+        if not self.clear_list(save=False):
+            return
         self.add_paths(paths, autoplay=False, save=False)
         if not restore:
             self.save_last_playlist()
@@ -684,7 +707,8 @@ class App:
             return
         if audio == self.current_path and self.player.ok and self._source_stamp == stamp:
             old = self._pitch_record
-            if entry[2].mode == "precise" and (old is None or old.mode != "precise"):
+            if (entry[2].mode == "precise" and (old is None or old.mode != "precise")
+                    and not self._edit_mode.get() and not self._has_unsaved_edits()):
                 self._apply_pitch_file(*entry, preserve_view=True)
                 self._set_track_status(audio, "音高文件")
                 return
@@ -729,6 +753,7 @@ class App:
         self._set_status(text)
         self._log(f"[更新等级] {text}")
         self._start_grade_scan()
+        self._update_suspect_harmony()
 
     def _set_track_grade(self, path, grade):
         for track in self.tracks:
@@ -785,6 +810,8 @@ class App:
         sel = set(self.tree.selection())
         if not sel:
             return
+        if self.current_path in sel and not self._allow_discard_edits():
+            return
         self.tracks = [t for t in self.tracks if t["path"] not in sel]
         if not self.tracks:
             self._cancel_grade_update()
@@ -806,6 +833,8 @@ class App:
         self.save_last_playlist()
 
     def clear_list(self, save=True):
+        if not self._allow_discard_edits():
+            return False
         self.stop_play()
         self.tracks = []
         self._cancel_grade_update()
@@ -825,6 +854,7 @@ class App:
         self.rebuild_tree()
         if save:
             self.save_last_playlist()
+        return True
 
     def cycle_loop(self):
         mode = self.v["loop_mode"]
@@ -849,6 +879,9 @@ class App:
         self._set_status(text)
 
     def next_track(self, autoplay=True, *, finished=False):
+        if finished and (self._edit_mode.get() or self._has_unsaved_edits()):
+            self._set_status("播放完毕 · 保留当前音高编辑，不自动切歌。")
+            return
         if not self.tracks:
             return
         loop = self.v["loop_mode"].get()
@@ -885,7 +918,10 @@ class App:
             return
         path = os.path.abspath(path)
         stamp = file_stamp(path)
-        if self.current_path == path and self.player.ok and self._source_stamp == stamp:
+        same = self.current_path == path and self.player.ok and self._source_stamp == stamp
+        if (not same or pitch is not None) and not self._allow_discard_edits():
+            return
+        if same:
             # 列表只有一首时会回到同一曲目，不因重播取消尚未完成的分离。
             self.stop_play()
             self._load_lyrics(path)
@@ -945,6 +981,8 @@ class App:
             self.add_paths([audio], autoplay=False)
             self.load_track(audio, autoplay=autoplay, prepare=False, pitch=loaded)
             return
+        if not self._allow_discard_edits():
+            return
         self.stop_play()
         self.current_path, self._source_stamp = "", None
         self.player.unload()
@@ -953,7 +991,7 @@ class App:
         self._retire_stem_workspace()
         self._load_lyrics()
         self.lbl_curve.configure(text=loaded[0].stem)
-        self.lbl_track_meta.configure(text="PCH · 仅查看曲线")
+        self.lbl_track_meta.configure(text="PCH · 无原音频")
         self._apply_pitch_file(*loaded)
         self.scale_pos.set_maximum(loaded[2].duration)
         self.seek(0.0)
@@ -998,23 +1036,182 @@ class App:
     def _minimum_note_ms(self):
         return CFG.NOTE_LENGTHS.get(self.v["note_length"].get(), CFG.DEFAULT_NOTE_MS)
 
+    # -- 手工编辑 ---------------------------------------------------------
+    def _build_edit_bar(self):
+        self._edit_buttons = {}
+        self._edit_widths = None
+        self._curve_toolbar.bind("<Configure>", self._layout_edit_bar)
+        self._edit_help = FieldHelp(self.root, self.skin)
+        self._edit_help.attach(self.edit_toggle, "edit-mode", "编辑模式查看未筛选的两条曲线，暂停自动跟随。"
+                               "用「导出音高文件」保存手工修改，不会写入原文件或套用显示平滑及门限。", keyboard=True)
+        tools = (
+            ("pan", "移动", "pan", TEXT, "拖动画布移动视野；滚轮放大时间轴，Shift+滚轮放大音高轴。"),
+            ("erase_lead", "蓝橡皮", "eraser", CYAN, "拖出选框，擦掉框内所有主旋律点；和声不变。"),
+            ("erase_harmony", "红橡皮", "eraser", RED, "拖出选框，擦掉框内所有和声点；主旋律不变。"),
+            ("pencil_lead", "蓝铅笔", "pencil", CYAN, "自由画主旋律，不吸附半音；同一时刻覆盖蓝轨原音高。"),
+            ("pencil_harmony", "红铅笔", "pencil", RED, "自由画和声，不吸附半音；同一时刻覆盖红轨原音高。"),
+            ("swap", "反转选框", "swap-box", ICE, "框内蓝红两轨交换。若另一轨同一时刻有音高但在框外，保留原样；请把两条线都框进去。"),
+        )
+        for tool, text, icon, color, hint in tools:
+            button = ttk.Button(self.edit_bar, text=text, image=self.skin.icon(icon, color, 14), compound="left",
+                                style="Edit.TButton", command=lambda k=tool: self._select_edit_tool(k))
+            button.pack(side="left", padx=(0, px(2)))
+            self._edit_help.attach(button, tool, f"{text}：{hint}", keyboard=True)
+            self._edit_buttons[tool] = button
+        for key, text, shortcut in (("undo", "撤销", "Ctrl+Z"), ("redo", "重做", "Ctrl+Y")):
+            button = ttk.Button(self.edit_bar, text=text, image=self.skin.icon(key, size=14), compound="left",
+                                style="Edit.TButton", command=lambda k=key: self._edit_history(k == "redo"))
+            button.pack(side="left", padx=(0, px(2)))
+            self._edit_help.attach(button, key, f"{text}（{shortcut}）；保留最近 20 步。", keyboard=True)
+            self._edit_buttons[key] = button
+
+    def _layout_edit_bar(self, _event=None):
+        width = self._curve_toolbar.winfo_width()
+        if not self.edit_bar.winfo_manager():
+            show_view = show_legend = True
+        elif width <= 1:
+            return
+        else:
+            buttons = self._edit_buttons.values()
+            if self._edit_widths is None:
+                # Measure using Tk metrics at this DPI; the selected button has the same geometry.
+                self._edit_widths = {}
+                for form in ("left", "image"):
+                    for button in buttons:
+                        button.configure(compound=form)
+                    self._edit_widths[form] = sum(b.winfo_reqwidth() + px(2) for b in buttons)
+            base = self.edit_toggle.winfo_reqwidth() + px(13)
+            view, legend = self._view_tools.winfo_reqwidth(), self.curve_legend.winfo_reqwidth()
+            show_view = width >= base + view + self._edit_widths["image"]
+            available = width - base - (view if show_view else 0)
+            form = "left" if available >= self._edit_widths["left"] else "image"
+            show_legend = available >= self._edit_widths[form] + legend
+            for button in buttons:
+                if str(button.cget("compound")) != form:
+                    button.configure(compound=form)
+        if show_view and not self._view_tools.winfo_manager():
+            self._view_tools.pack(side="left", before=self.edit_toggle)
+        elif not show_view and self._view_tools.winfo_manager():
+            self._view_tools.pack_forget()
+        if show_legend and not self.curve_legend.winfo_manager():
+            self.curve_legend.pack(side="right")
+        elif not show_legend and self.curve_legend.winfo_manager():
+            self.curve_legend.pack_forget()
+
+    def _sync_edit_ui(self):
+        record, edits = self._pitch_record, self._pitch_edits
+        active = record is not None and edits is not None and self._edit_mode.get()
+        both = record is not None and record.harmony is not None
+        self.edit_toggle.state(["!disabled" if record is not None else "disabled"])
+        if active and not self.edit_bar.winfo_manager():
+            self.edit_bar.pack(side="left", padx=(px(5), 0), after=self.edit_toggle)
+        elif not active and self.edit_bar.winfo_manager():
+            self.edit_bar.pack_forget()
+        for key, button in self._edit_buttons.items():
+            if key == "undo":
+                enabled = active and bool(edits.undo_stack)
+            elif key == "redo":
+                enabled = active and bool(edits.redo_stack)
+            else:
+                enabled = active and (both or key not in ("erase_harmony", "pencil_harmony", "swap"))
+            button.state(["!disabled" if enabled else "disabled"])
+            button.configure(style="Edit.Selected.TButton" if active and key == self._edit_tool else "Edit.TButton")
+        self._layout_edit_bar()
+        self.check_lead.state(["disabled" if active else "!disabled"])
+        self.check_harmony.state(["disabled" if active else "!disabled"])
+        self.pitch_canvas.set_editing(self._edit_tool if active else None, edits.tracks if active else None)
+
+    def _toggle_editor(self):
+        if self._edit_mode.get() and self._pitch_record is not None:
+            if self._pitch_edits is None:
+                self._pitch_edits = PitchEdits(self._pitch_record)
+            if self.player.playing:
+                self.toggle_play()
+            self._set_status("编辑模式 · 查看未筛选曲线 · 选工具后在画布拖动，完成后导出 PCH。")
+        else:
+            self._edit_mode.set(False)
+            self._set_status("已退出编辑模式 · 手工修改仍保留，导出音高文件后才会写入。"
+                             if self._has_unsaved_edits() else "已退出编辑模式。")
+        self._sync_edit_ui()
+
+    def _select_edit_tool(self, tool):
+        self._edit_tool = tool
+        self._sync_edit_ui()
+
+    def _apply_edit(self, tool, points):
+        if not self._edit_mode.get() or self._pitch_edits is None or not points:
+            return
+        edits = self._pitch_edits
+        blocked = 0
+        if tool == "swap":
+            if len(points) < 2:
+                self._set_status("请拖动绘制反转选框。")
+                return
+            changed, blocked = edits.swap(points[0], points[-1])
+        elif tool.startswith("pencil_"):
+            changed = edits.pencil(int(tool.endswith("harmony")), points)
+        elif tool.startswith("erase_"):
+            changed = len(points) >= 2 and edits.erase(int(tool.endswith("harmony")), points[0], points[-1])
+        else:
+            return
+        if changed:
+            self._set_pitch_record(self._pitch_record)
+        text = "已编辑 · 导出音高文件以保存。" if changed else "未改动音高。"
+        if blocked:
+            text += f" 有 {blocked} 帧与框外音高冲突而保留；可把两条线都框进去。"
+        self._set_status(text)
+
+    def _edit_history(self, redo=False):
+        if not self._edit_mode.get() or self._pitch_edits is None:
+            return
+        self.pitch_canvas.cancel_edit_gesture()
+        changed = (self._pitch_edits.redo if redo else self._pitch_edits.undo)()
+        if changed:
+            self._set_pitch_record(self._pitch_record)
+            self._set_status("已重做。" if redo else "已撤销。")
+
+    def _has_unsaved_edits(self):
+        return self._pitch_edits is not None and self._pitch_edits.dirty
+
+    def _allow_discard_edits(self):
+        return not self._has_unsaved_edits() or messagebox.askyesno(
+            "尚未导出的音高编辑", "当前音高修改还没有导出。要放弃修改并继续吗？\n"
+            "选「否」可返回并点「导出音高文件」保存。", default=messagebox.NO, parent=self.root)
+
     def _set_pitch_record(self, record, *, apply_plot=True):
+        if record is not self._pitch_record:
+            self._clear_suspect_harmony()
+            self._pitch_edits = None
+            self._edit_mode.set(False)
+            self._edit_tool = "pan"
         self._pitch_record = record
+        self._sync_edit_ui()
         self._prepared_tracks = self._record_grade = None
         precise = record is not None and record.mode == "precise"
         minimum_ms = self._minimum_note_ms() if precise else None
+        if record is not None:
+            lead_raw = working_tracks(record, self._pitch_edits)[0]
+            harmony = self._filtered_harmony()
         if precise:
-            lead = prepare_track(record.lead, minimum_ms)
-            harmony = self._filtered_harmony() if self._raw_harmony is not None else record.harmony
-            other = prepare_track(harmony if harmony is not None else (), minimum_ms, guard_low=False)
+            authored = manual_mask(self._pitch_edits, 0)
+            lead = prepare_track(lead_for_rating(record, lead_raw, authored=authored), minimum_ms, authored=authored)
+            other = self._prepare_harmony(harmony, minimum_ms)
             self._prepared_tracks = (lead, other)
-            self._record_grade = GradeStore(pitch_store().directory, minimum_ms).for_record(record, prepared=lead)
+            if self._pitch_edits is not None and self._pitch_edits.revision:
+                self._record_grade = rate_melody(lead)
+            else:
+                self._record_grade = GradeStore(pitch_store().directory, minimum_ms).for_record(record, prepared=lead)
         if apply_plot and record is not None:
-            self.pitch_canvas.set_note_tracks(minimum_ms, self._prepared_tracks)
+            self.pitch_canvas.midi = lead_raw
+            self.pitch_canvas.harmony = np.zeros(0) if harmony is None else harmony
+            self.pitch_canvas.set_note_tracks(minimum_ms, self._prepared_tracks,
+                                              authored=tuple(manual_mask(self._pitch_edits, i) for i in (0, 1)))
+            if self._suspect_mask is not None and self.v["hide_suspect_harmony"].get():
+                self._describe_suspect_result()
         available = record is not None and bool(self.current_path) and self.player.ok
-        if available:
+        if available and not (self._pitch_edits is not None and self._pitch_edits.revision):
             self._set_track_grade(self.current_path, self._record_grade)
-        self.btn_export_pitch.state(["!disabled" if available else "disabled"])
+        self.btn_export_pitch.state(["!disabled" if record is not None else "disabled"])
         self._sync_harmony_ui()
         self._refresh_song_overview()
 
@@ -1045,28 +1242,41 @@ class App:
         self._set_pitch_record(record, apply_plot=False)
         self._done_sig = "pch:" + record.sha256
         pos = self.player.position() if self.player.ok else 0.0
-        harmony = self._filtered_harmony() if self._raw_harmony is not None else record.harmony
+        lead = working_tracks(record, self._pitch_edits)[0]
+        harmony = self._filtered_harmony()
         duration = self.player.duration if self.player.ok else record.duration
         canvas = self.pitch_canvas
         view = (canvas.x0, canvas.x1, canvas.y0, canvas.y1) if canvas._user_y_view else (canvas.x0, canvas.x1)
-        canvas.set_data(np.arange(record.frames) * PCH_STEP, record.lead, duration,
+        canvas.set_data(np.arange(record.frames) * PCH_STEP, lead, duration,
                         reveal_from=pos if self.player.ok and self.v["reveal"].get() else None, harmony=harmony,
                         minimum_ms=self._minimum_note_ms() if self._prepared_tracks is not None else None,
                         prepared=self._prepared_tracks)
         if preserve_view:
             canvas.set_view(*view)
         canvas.set_playhead(pos)
+        self._update_suspect_harmony()
 
     def choose_export_pitch(self):
         record = self._pitch_record
-        if record is None or not self.current_path or not self.player.ok:
+        if record is None:
             return
-        audio = Path(self.current_path)
-        sidecar = audio.with_suffix(PCH_EXT)
+        if self._pending_pitch_export is not None:
+            self._set_status("已经选好文件名，疑似和声筛选完成后会自动保存。")
+            return
+        source = self.current_path
+        audio = Path(source) if source and self.player.ok else None
+        check = self._needs_suspect_check(record)
+        if check and self._suspect_mask is None:
+            self._update_suspect_harmony()
+            if self._suspect_problem:
+                self._set_status(f"未导出 · {self._suspect_problem}")
+                return
+        name = Path(record.audio_name if audio is None else audio.name)
         store = pitch_store()
-        folder = store.directory if store.directory.is_dir() else audio.parent
+        folder = self._pitch_file[0].parent if self._pitch_file is not None else (
+            store.directory if store.directory.is_dir() else audio.parent if audio is not None else CFG.DATA_ROOT)
         path = filedialog.asksaveasfilename(parent=self.root, title="导出音高文件", initialdir=str(folder),
-                                            initialfile=sidecar.name, defaultextension=PCH_EXT, filetypes=PCH_FILTER)
+                                            initialfile=name.stem + "_导出.pch", defaultextension=PCH_EXT, filetypes=PCH_FILTER)
         if not path:
             return
         target = Path(path)
@@ -1074,20 +1284,49 @@ class App:
             self._set_status("请选择 .pch 文件名，未改写其他文件。")
             return
         try:
-            if file_stamp(audio) != self._source_stamp or record.sha256 != file_id(audio):
-                raise OSError("原音频已更改，请重新载入后再导出。")
+            if self._pitch_record is not record or source != self.current_path:
+                raise OSError("当前曲目已切换，请重新导出。")
+            if check and self._suspect_problem:
+                raise OSError(self._suspect_problem)
             expected = file_stamp(target) if target.exists() else None
-            if expected is not None and store.contains(target) and read_stamped_pitch(target)[2].sha256 != record.sha256:
-                raise OSError("这个名字已用于另一首歌，请换一个文件名或目录。")
-            write_pitch(target, record, audio_name=audio.name, expected=expected)
-            if self._pitch_file is not None and target.resolve() == self._pitch_file[0].resolve():
-                self._pitch_file = (target.absolute(), file_stamp(target))
+            if expected is not None:
+                old = read_stamped_pitch(target)[2]
+                if old.sha256 != record.sha256:
+                    raise OSError("这个名字已用于另一首歌，请换一个文件名或目录。")
         except (OSError, ValueError) as exc:
             self._set_status(f"导出音高文件失败：{exc}")
             self._log(f"[音高文件] {exc}")
+            return
+        mask = self._suspect_mask if check else None
+        defer = check and mask is None
+        edits = self._pitch_edits
+        draft = edits.snapshot() if defer and edits is not None else edits
+        stamp = self._source_stamp
+
+        def save(reject):
+            try:
+                if self._pitch_record is not record or self.current_path != source:
+                    raise OSError("当前曲目已切换，未导出。")
+                if audio is not None and (file_stamp(audio) != stamp or record.sha256 != file_id(audio)):
+                    raise OSError("原音频已更改，请重新载入后再导出。")
+                out = export_record(record, draft, suspect=reject)
+                write_pitch(target, out, audio_name=name.name, expected=expected)
+                if self._pitch_file is not None and target.resolve() == self._pitch_file[0].resolve():
+                    self._pitch_file = (target.absolute(), file_stamp(target))
+            except (OSError, ValueError) as exc:
+                self._set_status(f"导出音高文件失败：{exc}")
+                self._log(f"[音高文件] {exc}")
+            else:
+                if edits is not None:
+                    edits.saved_revision = draft.revision
+                self._set_status(f"已导出音高文件 · {target.name}")
+                self._log(f"[音高文件] 已保存：{target}")
+
+        if defer:
+            self._pending_pitch_export = save
+            self._set_status("已选好文件名 · 正在去除疑似和声，完成后自动保存。")
         else:
-            self._set_status(f"已导出音高文件 · {target.name}")
-            self._log(f"[音高文件] 已保存：{target}")
+            save(mask)
 
     # -- 分析 -------------------------------------------------------------
     def params(self) -> dict:
@@ -1129,7 +1368,7 @@ class App:
     def on_param_change(self):
         if not self.current_path:
             return
-        if self._pitch_file is not None:
+        if self._pitch_file is not None or self._has_unsaved_edits():
             self._set_status("正在使用 .pch · 点「重新测音」应用新的测音参数")
             return
         self._discard_analysis()
@@ -1144,8 +1383,11 @@ class App:
         self._auto_timer = None
         self.start_analysis(auto=True)
 
-    def _new_job(self, **flags):
-        return AnalysisJob(self.current_path, self.params(), log=lambda s: self.post(self._log, s),
+    def _new_job(self, *, mode_override=None, **flags):
+        params = self.params()
+        if mode_override is not None:
+            params["pitch_mode"] = mode_override
+        return AnalysisJob(self.current_path, params, log=lambda s: self.post(self._log, s),
                            chunk_sec=self.ival("chunk", 20), workspace=self._stem_workspace, **flags)
 
     def remeasure(self):
@@ -1153,6 +1395,10 @@ class App:
 
     def start_analysis(self, auto=False, *, force=False, stems_only=False):
         if auto and not self.v["auto"].get():
+            return
+        if not stems_only and self._has_unsaved_edits():
+            if not auto:
+                self._set_status("请先导出当前编辑，或撤销修改，再重新测音。")
             return
         if self._grade_update is not None:
             if stems_only:
@@ -1208,6 +1454,9 @@ class App:
             self._launch_analysis(job)
 
     def _launch_analysis(self, job):
+        if not job.stems_only and self._has_unsaved_edits():
+            self._set_status("已保留刚才的编辑；如需重测，请先导出。")
+            return
         if not job.stems_only and job.update_sidecar is not None and self._pitch_record is not None:
             self._discard_analysis(keep_pitch_file=True)
         self.job = job
@@ -1257,6 +1506,9 @@ class App:
         if self.job is not job:
             return
         self.job = None
+        suspect_split = job is self._suspect_split
+        if suspect_split:
+            self._suspect_split = None
         if not job.stopped and self.current_path == job.path:
             label = "分轨" if job.stems_only else CFG.PITCH_MODES[job.mode]
             if not job.stems_only:
@@ -1282,12 +1534,16 @@ class App:
                 else:
                     self._set_status("音轨已就绪")
                     self._log("[分轨] 音轨已就绪")
+                if job.stems and job.recipe == "precise":
+                    self._suspect_problem = ""
                 if job.stems and job.recipe_sig == self._new_job(stems_only=True).recipe_sig:
                     self._stem_paths = job.stems
                     self._stem_recipe = job.recipe_sig
                     self._finish_stem_request()
                     if self.v["save_stems"].get():
                         self._save_stem_set(Path(job.path).parent, automatic=True)
+                if suspect_split and not job.stems and self._needs_suspect_check(self._pitch_record):
+                    self._suspect_failed("未取得精细分轨，请检查分离模型与运行环境。")
             else:
                 if job.stems_only or job.mode != "quick":
                     self._stem_request = None
@@ -1297,11 +1553,14 @@ class App:
                     if self._load_matching_pitch(candidate=job.update_sidecar[0]):
                         err += " · 已保留原 PCH 曲线"
                 self._set_status(f"{label}失败：{err}")
+                if suspect_split and self._needs_suspect_check(self._pitch_record):
+                    self._suspect_failed(f"无法去除疑似和声：{err}")
         pending, self._pending_job = self._pending_job, None
         if pending and pending.path == self.current_path:
             self._launch_analysis(pending)
         elif ok and not job.stopped and not job.stems_only and self._stem_request and not self._stem_paths:
             self.start_analysis(stems_only=True)
+        self._update_suspect_harmony()
         self._maybe_start_grade_update()
 
     def _replace_pitch_file(self, job):
@@ -1323,19 +1582,159 @@ class App:
                 break
 
     def _filtered_harmony(self):
-        return filter_harmony(*self._raw_harmony, self.v["harmony_gate"].get())
+        gate = self.v["harmony_gate"].get()
+        if self._pitch_record is not None:
+            harmony = harmony_at_level(self._pitch_record, self._pitch_edits, gate)
+            reject = self._suspect_mask if self._needs_suspect_check(self._pitch_record) else None
+            return harmony_without_suspects(harmony, reject, self._pitch_edits)
+        return filter_harmony(*self._raw_harmony, gate)
+
+    def _prepare_harmony(self, harmony, minimum_ms):
+        return prepare_track(harmony if harmony is not None else (), minimum_ms, guard_low=False,
+                             authored=manual_mask(self._pitch_edits, 1))
+
+    def _refresh_harmony_view(self):
+        if self._prepared_tracks is None:
+            return
+        harmony = self._filtered_harmony()
+        minimum_ms = self._minimum_note_ms()
+        # Apply the same pre-trend exclusions to the red curve and the time
+        # distribution. Reuse the prepared lead and its existing rating.
+        self._prepared_tracks = self._prepared_tracks[0], self._prepare_harmony(harmony, minimum_ms)
+        self.pitch_canvas.harmony = np.zeros(0) if harmony is None else harmony
+        self.pitch_canvas.set_note_tracks(minimum_ms, self._prepared_tracks)
+        self._refresh_song_overview()
 
     def on_harmony_gate(self, _event=None):
         self._save_settings()
-        if self._raw_harmony is not None:
-            harmony = self._filtered_harmony()
-            self.pitch_canvas.harmony = harmony
-            minimum_ms = self._minimum_note_ms()
-            if self._prepared_tracks is not None:
-                self._prepared_tracks = self._prepared_tracks[0], prepare_track(harmony, minimum_ms, guard_low=False)
-            self.pitch_canvas.set_note_tracks(minimum_ms, self._prepared_tracks)
-            if self._prepared_tracks is not None:
-                self._refresh_song_overview()
+        if self._prepared_tracks is not None:
+            self._refresh_harmony_view()
+        elif self._raw_harmony is not None:
+            self.pitch_canvas.harmony = self._filtered_harmony()
+            self.pitch_canvas.set_note_tracks(self._minimum_note_ms())
+
+    def _needs_suspect_check(self, record):
+        return (self.v["hide_suspect_harmony"].get() and record is not None
+                and record.harmony is not None and not record.suspects_filtered)
+
+    def _stop_suspect_job(self):
+        if self._suspect_job is not None:
+            self._suspect_job.set()
+            self._suspect_job = None
+
+    def _clear_suspect_harmony(self):
+        self._stop_suspect_job()
+        self._stop_suspect_split()
+        self._suspect_mask = None
+        self._suspect_problem = ""
+        self._pending_pitch_export = None
+        self.suspect_status.set("")
+
+    def _stop_suspect_split(self):
+        if self._suspect_split is not None and self._stem_request is None:
+            self._suspect_split.stop()
+
+    def _suspect_failed(self, text):
+        self._suspect_problem = text
+        self.suspect_status.set(text)
+        if self._pending_pitch_export is not None:
+            self._pending_pitch_export = None
+            self._set_status(f"未导出 · {text}")
+
+    def on_hide_suspect_harmony(self):
+        self._save_settings()
+        self._suspect_problem = ""
+        if self._suspect_mask is not None:
+            self._refresh_harmony_view()
+        self._update_suspect_harmony()
+
+    def _update_suspect_harmony(self):
+        if not self.v["hide_suspect_harmony"].get():
+            self._stop_suspect_job()
+            self._stop_suspect_split()
+            self.suspect_status.set("")
+            if self._pending_pitch_export is not None:
+                self._pending_pitch_export = None
+                self._set_status("已取消去除疑似和声，未保存等待中的导出。")
+            return
+        record = self._pitch_record
+        if record is None or record.harmony is None:
+            self.suspect_status.set("等待精细测音曲线。")
+            return
+        if record.suspects_filtered:
+            self.suspect_status.set("此 PCH 已保存去除疑似和声的结果。")
+            return
+        if self._suspect_mask is not None:
+            self._describe_suspect_result()
+            return
+        if self._suspect_job is not None:
+            return
+        if self._suspect_problem:
+            self.suspect_status.set(self._suspect_problem)
+            return
+        if not np.isfinite(record.harmony).any():
+            self._accept_suspect_mask(np.zeros(record.frames, dtype=bool))
+            return
+        if (self.job is not None and not self.job.stopped and self.job.path == self.current_path
+                and self.job.recipe == "precise"):
+            self.suspect_status.set("正在准备精细分轨，之后自动去除疑似和声。")
+            return
+        recipe = self._new_job(mode_override="precise", stems_only=True)
+        paths = self._stem_paths if self._stem_recipe == recipe.recipe_sig else {}
+        workspace = self._stem_workspace
+        # Also try the verified bundle when opening a PCH without its source audio.
+        duration = self.player.duration if self.player.ok and self.current_path else record.duration
+        bundle = StemBundle(record.sha256, recipe.recipe_sig, "precise",
+                            max(1, round(duration * SEP_SR)), workspace)
+        token = self._suspect_job = threading.Event()
+        self.suspect_status.set("正在比对和声、伴奏和主唱…")
+        workspace.acquire()
+
+        def worker():
+            try:
+                files = paths if all(role in paths and paths[role].is_file() for role in SUSPECT_ROLES) else bundle.paths()
+                mask = suspect_frames(files, record.harmony, token.is_set) if files else None
+                self.post(self._finish_suspect_harmony, token, recipe, mask, "")
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.post(self._finish_suspect_harmony, token, recipe, None, str(exc))
+            finally:
+                workspace.release()
+
+        threading.Thread(target=worker, name="pitch-harmony-review", daemon=False).start()
+
+    def _finish_suspect_harmony(self, token, recipe, mask, error):
+        if token is not self._suspect_job:
+            return
+        self._suspect_job = None
+        if error:
+            self._log(f"[疑似和声] {error}")
+            self._suspect_failed(f"无法比对分轨：{error}")
+        elif mask is not None:
+            self._accept_suspect_mask(mask)
+        elif not self.current_path or not self.player.ok:
+            self._suspect_failed("缺少原音频和可用分轨。请打开原音频，或取消「去除疑似和声」。")
+        elif recipe.path != self.current_path or recipe.source_identity_stamp != self._source_stamp:
+            self._suspect_failed("原音频已更改，请重新载入再去除疑似和声。")
+        elif self.job is not None or self._pending_job is not None or self._grade_update is not None:
+            self.suspect_status.set("等待当前任务结束，随后自动准备分轨。")
+        else:
+            self._suspect_split = recipe
+            self.suspect_status.set("正在自动准备精细分轨，不会重测音高。")
+            self._launch_analysis(recipe)
+
+    def _accept_suspect_mask(self, mask):
+        self._suspect_mask = mask
+        if mask.any():
+            self._refresh_harmony_view()
+        self._describe_suspect_result()
+        save, self._pending_pitch_export = self._pending_pitch_export, None
+        if save is not None:
+            save(mask)
+
+    def _describe_suspect_result(self):
+        has_suspect = applicable_suspects(self._suspect_mask, self._pitch_edits).any()
+        self.suspect_status.set("已去除疑似串音 · 红线、和声分布和导出同步。" if has_suspect
+                                else "未发现足够明确的串音，保留和声。")
 
     def on_note_length(self, _event=None):
         self._save_settings()
@@ -1385,6 +1784,10 @@ class App:
             self._settings_win.eq.refresh()
 
     def _reset_stems(self, to_original=False):
+        restore_harmony = to_original and self._suspect_mask is not None and self._needs_suspect_check(self._pitch_record)
+        self._clear_suspect_harmony()
+        if restore_harmony:
+            self._refresh_harmony_view()
         self._stem_request = None
         self._stem_paths = {}
         self._stem_recipe = ""
@@ -1846,6 +2249,7 @@ class App:
             self._harmony_combo.state(["!disabled" if two_tracks and has_levels else "disabled"])
         if self._settings_win is not None:
             self._settings_win.note_length_combo.state(["!disabled" if precise else "disabled"])
+            self._settings_win.suspect_check.state(["!disabled" if two_tracks else "disabled"])
         if two_tracks and not self.check_lead.winfo_manager():
             self.lbl_lead.pack_forget()
             self.lbl_harmony.pack_forget()
@@ -1889,6 +2293,8 @@ class App:
                 self.job.stop()
             if self._pending_job and self._pending_job.stems_only:
                 self._pending_job = None
+        if self._pitch_record is not None:
+            self._update_suspect_harmony()
 
     @staticmethod
     def _method_key(mode):
@@ -1929,6 +2335,15 @@ class App:
         self.root.bind("<Home>", self.on_key_home)
         self.root.bind("<End>", self.on_key_end)
         self.root.bind("<Control-o>", lambda e: self.add_files())
+        self.root.bind("<Control-z>", lambda e: self._on_edit_key(e, False))
+        self.root.bind("<Control-y>", lambda e: self._on_edit_key(e, True))
+        self.root.bind("<Control-Shift-Z>", lambda e: self._on_edit_key(e, True))
+        self.root.bind("<Escape>", lambda _e: "break" if self.pitch_canvas.cancel_edit_gesture() else None)
+
+    def _on_edit_key(self, event, redo):
+        if self._edit_mode.get() and not self._is_typing(event.widget):
+            self._edit_history(redo)
+            return "break"
 
     def _bind_traces(self):
         self.v["method"].trace_add("write", self._on_method_change)
@@ -1942,6 +2357,8 @@ class App:
     def _on_chunk_setting(self, *_args):
         self._reset_stems(to_original=True)
         self.on_param_change()
+        if self._pitch_record is not None:
+            self._update_suspect_harmony()
 
     def _on_auto_change(self, *_args):
         if self.v["auto"].get():
@@ -1986,6 +2403,7 @@ class App:
         self.ui_q.put((fn, args))
 
     def _pump_ui(self):
+        self._ui_pump_id = None
         if self._closed:
             return
         while True:
@@ -1997,7 +2415,8 @@ class App:
                 fn(*args)
             except Exception as exc:
                 self._log(f"[UI 回调错误] {exc}")
-        self.root.after(30, self._pump_ui)
+        if not self._closed:
+            self._ui_pump_id = self.root.after(30, self._pump_ui)
 
     def toggle_log_panel(self, save=True):
         if self.v["show_log"].get():
@@ -2046,7 +2465,12 @@ class App:
         if self._runtime_tasks.running == "install":
             dark_notice(self.root, "正在安装组件", "请等待安装结束，或在 设置 → 运行环境 取消安装，再关闭播放器。")
             return
+        if not self._allow_discard_edits():
+            return
         self._closed = True
+        if self._ui_pump_id is not None:
+            self.root.after_cancel(self._ui_pump_id)
+            self._ui_pump_id = None
         self._grade_stop.set()
         if self._grade_update is not None:
             self._grade_update[0].cancel()
@@ -2055,6 +2479,7 @@ class App:
             self._save_settings()
         if self.job:
             self.job.stop()
+        self._stop_suspect_job()
         self.player.stop()
         self._stem_workspace.close()
         if self._tick_id:

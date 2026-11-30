@@ -40,11 +40,12 @@ PARAM_HELP = {
     "measure": "按当前模式和算法准备音高，优先复用已有缓存。",
     "remeasure": "跳过音高缓存重新估音高；成功后更新音高库里的 .pch。已有分轨仍可复用，不修改原音频。",
     "plot_theme": "在星空、深海和浅色之间切换，只改变音高画布的外观。",
-    "curve_style": "原始：不做显示平滑。平滑：减少局部抖动。趋势：突出旋律走向。精细模式都应用时长门限；切换样式不重测、不改评分。",
+    "curve_style": "原始：不做显示平滑。平滑：减少局部抖动。趋势：突出旋律走向。精细模式都应用时长门限；切换样式不改变评分或导出的音高值。",
     "follow_mode": "自动跟随时，「翻页」在播放头越界后整页跳转；「实时」让画布连续滚动。",
     "tick_ms": "画面刷新间隔，可填 1–200 ms。越小刷新越频繁，但可能更耗资源；不改变测音步长。",
-    "harmony_gate": "按音量过滤精细模式的和声红线、音域和时长占比。默认 -18 dB；-24 dB 更宽松，「不过滤」仅关闭音量筛选。主旋律、声音和导出不变。",
-    "note_length": "精细模式先找趋势音符。连续时长不到设定值的音不画、不计入音域、占比或难度；正好到门限的保留。默认 100 ms，可调低以保留短装饰音。选不按时长过滤并切到原始，可检查原测音点。不会重测或改写 PCH。",
+    "harmony_gate": "按音量过滤精细模式的和声红线、音域和时长占比。默认 -18 dB；-24 dB 更宽松。只影响显示和统计，不删导出文件中的音高。手工修订不受音量门限影响。",
+    "hide_suspect_harmony": "勾选后自动比对；没有精细分轨时会为当前曲目准备，不重测音高。疑似串音会从红线、和声分布和导出的音高文件中去除。导出时如果还在比对，选好文件名后会自动保存。试听、WAV 和手工修订不受影响。",
+    "note_length": "只影响精细模式的显示与统计，不影响导出。连续的手工笔迹（包括滑音）按整段时长判断。默认 100 ms，可调低，或选「不按时长过滤」。",
     "follow": "让画布跟随播放头。手动拖动后约 2 秒恢复；关闭后可一直停在当前视野。",
     "reveal": "播放头经过后把已播曲线提亮，不改变线宽或测音结果。",
     "preview_ahead": "用淡线预览已经测出但还没播到的音高；关闭后不提前显示。",
@@ -428,6 +429,12 @@ class PlayerOptions(tk.Toplevel):
         )):
             group, _ = self.help.beside(switches, ttk.Checkbutton, key, text=text, variable=v[key], command=command)
             group.grid(row=i//2, column=i%2, sticky="w", padx=(0, px(24)), pady=px(2))
+        group, self.suspect_check = self.help.beside(
+            switches, ttk.Checkbutton, "hide_suspect_harmony", text="去除疑似和声",
+            variable=v["hide_suspect_harmony"], command=app.on_hide_suspect_harmony)
+        group.grid(row=2, column=0, columnspan=2, sticky="w", pady=px(2))
+        ttk.Label(switches, textvariable=app.suspect_status, style="Hint.TLabel", wraplength=px(550)).grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=(px(21), 0))
         ttk.Separator(pane).pack(fill="x", pady=(px(3), px(12)))
         for line in ("初始显示 30 秒；滚轮放大最短 10 秒，拖动松手约 2 秒后恢复跟随。",
                      "刷新 1–200 ms，只影响画面；测音时间轴不变。",
