@@ -129,25 +129,26 @@ def check_male_high_register():
 
 
 def check_female_high_register():
-    mid, gap = np.full(3000, 65.), np.full(10, np.nan)
-    a5 = np.full(75, 81.)
-    repeated = np.r_[a5, gap, a5, gap, a5]
-    grade = lambda x: rate_melody(x).female
-    brief = grade(np.r_[mid, np.full(20, 81.)])
-    held = grade(np.r_[mid, np.full(90, 81.)])
-    upper = grade(np.r_[mid, repeated])
-    assert brief.tenths == 73 and brief.tenths < held.tenths < upper.tenths == 91
-    fragments = np.tile(np.r_[np.full(25, 81.), gap], 9)
-    fragmented = grade(np.r_[mid, fragments])
-    assert fragmented.high_share == upper.high_share and fragmented.tenths < upper.tenths
-    lower = grade(np.r_[mid, np.tile(np.r_[np.full(75, 79.), gap], 3)])
-    assert lower.tenths < upper.tenths  # Same duration, G5 instead of A5.
-    b4 = grade(np.r_[mid[:1400], np.full(1600, 71.), gap, repeated])
-    c5 = grade(np.r_[mid[:1400], np.full(1600, 72.), gap, repeated])
-    assert b4.high_share == upper.high_share < c5.high_share and b4.tenths < c5.tenths
-    assert grade(np.r_[mid, gap, np.full(9, 84.)]) == grade(mid)  # Too short to be an effective note.
-    assert grade(np.full(300, 72.)).level != 'S'  # C5 is not the male C5 reference.
-    print('[女声高音] A5 短唱 7.3 与重复 9.1；等累计时长区分连续时长，区分 B4 和 C5 音区')
+    gap = np.full(20, np.nan)
+
+    def phrase(note, lengths, middle=64.):
+        return summarize(np.r_[np.full(6000, middle), gap,
+                               *(part for n in lengths for part in (np.full(n, note), gap))])
+
+    # Same comfort zone, varied height, longest hold, and cumulative duration.
+    for note, expected in ((71., (53, 57, 57)), (72., (55, 61, 62)), (74., (57, 64, 66)),
+                           (76., (60, 71, 76)), (79., (66, 87, 89)), (81., (73, 93, 95))):
+        scores = tuple(phrase(note, lengths).female.tenths for lengths in ((20,), (90,)*3, (300,)*4))
+        assert scores == expected, (note, scores, expected)
+    held, chopped = phrase(74., (270,)), phrase(74., (30,)*9)
+    assert held.lead == chopped.lead and held.female.high_share == chopped.female.high_share
+    assert held.female.tenths > chopped.female.tenths
+    assert phrase(70., (90,)*3).female.high_share == 0.
+    assert np.isclose(phrase(71., (90,)*3).female.high_share, 270 / 6270)
+    assert phrase(77., (9,)).female.tenths == 50 < phrase(77., (10,)).female.tenths < 60
+    low = phrase(69., (60,)*3, middle=52.).female
+    assert low.tenths == 68 and low.high_share == 0.
+    print('[女声高音] B4 起，音高／累计／连续时长对照通过；保留短音门限及低音负担')
 
 
 def check_cache(work):
@@ -203,7 +204,8 @@ def check_cache(work):
         assert conn.execute('SELECT content FROM song_grades').fetchone() == ('legacy',)
         assert conn.execute(f'SELECT minimum_ms, count(*) FROM {PROFILE_TABLE} WHERE version=? '
                             'GROUP BY minimum_ms ORDER BY minimum_ms', (RATING_VERSION,)).fetchall() == [(80, 1), (100, 3)]
-        conn.execute(f'UPDATE {PROFILE_TABLE} SET version=?', (RATING_VERSION - 1,))
+        conn.execute(f'UPDATE {PROFILE_TABLE} SET version=?, female_tenths=69, female_grade=?',
+                     (RATING_VERSION - 1, 'C'))
     assert db.for_record(changed).letters == 'DD'  # old formula is not accepted as a cache hit
     print('[评分库] 旧表保留；改名、时长粗筛、SHA 防错配、评分版本、音量/时长门限与手动改音通过')
 

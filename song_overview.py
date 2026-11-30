@@ -13,7 +13,7 @@ from pitch_file import FRAME_SEC
 
 # Match the visible pitch canvas (C0–C8). These are note bins, not pitch classes.
 FIRST_NOTE, LAST_NOTE = 12, 108
-RATING_VERSION = 9
+RATING_VERSION = 10
 RATING_LEVELS = "DCBAS"
 RATING_LEGEND = "  ·  ".join(
     f"{level} {name} {5+i:.1f}–{(10.0 if level == 'S' else 5.9+i):.1f}"
@@ -60,9 +60,12 @@ class _UpperBand:
 _MALE_UPPER = _UpperBand(note_to_midi("F4"),
                          (5.75, 6.45, 7.10, 7.75, 8.45, 8.85, 9.20, 9.65, 9.78, 9.89, 9.95, 10.),
                          75, 80)
-_FEMALE_UPPER = _UpperBand(note_to_midi("C5"),
-                           (6.20, 6.55, 6.90, 7.30, 7.75, 8.20, 8.65, 9.10, 9.40, 9.70, 9.82, 9.90, 9.95, 9.98, 10.),
-                           60, 70)
+_FEMALE_UPPER_BASE = _UpperBand(note_to_midi("C5"),
+                                (6.20, 6.55, 6.90, 7.30, 7.75, 8.20, 8.65, 9.10, 9.40, 9.70, 9.82, 9.90, 9.95, 9.98, 10.),
+                                60, 70)
+_FEMALE_HIGH_START = note_to_midi("B4")
+_FEMALE_HIGH_TARGETS = (5.75, 6.20, 6.38, 6.55, 6.90, 7.30, 7.75, 8.20,
+                        8.72, 9.15, 9.70, 9.82, 9.90, 9.95, 9.98, 10.00)
 
 
 def note_name(note: int) -> str:
@@ -308,39 +311,49 @@ def _male_tenths(tenths):
     return tenths + floor(uplift + .5)
 
 
-def _upper_rating(notes, stats, base, profile):
-    """Refine a voice's upper-register rating using supported pitch and time.
+def _upper_peak(notes, stats, start, targets, share, total, *, soften_short=False):
+    """Score supported high pitches; silence and notes below each threshold break a hold."""
+    def saturation(ratio):
+        return sqrt(min(1., ratio))
 
-    Both peak and upper tessitura grow with evidence. Adjacent high notes can
-    form a phrase, but silence and notes below the threshold break the hold.
-    """
-    start = profile.start - FIRST_NOTE
-    counts = stats.counts
-    total_high = sum(counts[start:])
+    high_hold = _runs(notes >= start).max(initial=0) * FRAME_SEC
+    tessitura = (.60 * saturation(share / .35) + .25 * saturation(total / 30.)
+                 + .15 * saturation(high_hold / 2.))
+    peak = 5.
+    for note in range(start, stats.highest + 1):
+        if not stats.counts[note - FIRST_NOTE]:
+            continue
+        runs = _runs(notes >= note)
+        held, seconds = runs.max(initial=0) * FRAME_SEC, runs.sum() * FRAME_SEC
+        supported = .60 * saturation(held / .90) + .40 * saturation(seconds / 2.50)
+        confidence = saturation(max(held / .25, seconds / .60)) if soften_short else 1.
+        target = targets[min(note - start, len(targets) - 1)]
+        peak = max(peak, 5. + (target - 5.) * confidence * (.22 + .64 * supported + .14 * tessitura))
+    return peak
+
+
+def _upper_rating(notes, stats, base, profile):
+    total_high = sum(stats.counts[profile.start - FIRST_NOTE:])
     share = total_high / stats.voiced
     if not total_high or base.tenths <= profile.blend_from:
         return Difficulty(base.tenths, base.low_share, share)
 
-    def saturation(ratio):
-        return sqrt(min(1., ratio))
-
-    high_hold = _runs(notes >= profile.start).max(initial=0) * FRAME_SEC
-    tessitura = (.60 * saturation(share / .35) + .25 * saturation(total_high * FRAME_SEC / 30.)
-                 + .15 * saturation(high_hold / 2.))
-    peak = 5.
-    for i in range(start, stats.highest - FIRST_NOTE + 1):
-        if not counts[i]:
-            continue
-        runs = _runs(notes >= i + FIRST_NOTE)
-        held, seconds = runs.max(initial=0) * FRAME_SEC, runs.sum() * FRAME_SEC
-        supported = .60 * saturation(held / .90) + .40 * saturation(seconds / 2.50)
-        target = profile.targets[min(i - start, len(profile.targets) - 1)]
-        peak = max(peak, 5. + (target - 5.) * (.22 + .64 * supported + .14 * tessitura))
-
     # Blend into the base score rather than adding a fixed high-note bonus.
+    peak = _upper_peak(notes, stats, profile.start, profile.targets, share, total_high * FRAME_SEC)
     blend = min(1., (base.tenths - profile.blend_from) / (profile.blend_to - profile.blend_from))
     tenths = floor(base.tenths + blend * max(0., 10. * peak - base.tenths) + .5)
     return Difficulty(min(100, tenths), base.low_share, share)
+
+
+def _female_upper_rating(notes, stats, base):
+    previous = _upper_rating(notes, stats, base, _FEMALE_UPPER_BASE)
+    total = sum(stats.counts[_FEMALE_HIGH_START - FIRST_NOTE:]) * FRAME_SEC
+    if not total:
+        return previous
+    share = total / (stats.voiced * FRAME_SEC)
+    peak = _upper_peak(notes, stats, _FEMALE_HIGH_START, _FEMALE_HIGH_TARGETS, share, total, soften_short=True)
+    tenths = max(previous.tenths, min(100, floor(10. * peak + .5)))
+    return Difficulty(tenths, previous.low_share, share)
 
 
 def _ratings(notes, stats) -> SongGrade | None:
@@ -349,7 +362,7 @@ def _ratings(notes, stats) -> SongGrade | None:
     male, female = (_difficulty(notes, stats, profile) for profile in PROFILES)
     male = Difficulty(_male_tenths(male.tenths), male.low_share, male.high_share)
     male = _upper_rating(notes, stats, male, _MALE_UPPER)
-    female = _upper_rating(notes, stats, female, _FEMALE_UPPER)
+    female = _female_upper_rating(notes, stats, female)
     return SongGrade(male, female, stats.lowest, stats.highest)
 
 
